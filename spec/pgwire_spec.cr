@@ -1,0 +1,472 @@
+require "./spec_helper"
+
+private def build_pg_test_session(pool : Querious::Columnar::MemoryPool, ctx : Fiber::ExecutionContext = Fiber::ExecutionContext.default)
+  session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+
+  items_schema = Querious::Columnar::Schema.new([
+    Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
+    Querious::Columnar::Field.new("price", Querious::Columnar::DataType.float64, nullable: true),
+    Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: true),
+    Querious::Columnar::Field.new("active", Querious::Columnar::DataType.boolean, nullable: true),
+  ])
+
+  batch = Querious::Columnar::RecordBatch.new(items_schema, [
+    Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64, 5_i64], pool: pool),
+    Querious::Columnar::Float64Array.from_nullable([10.5, 50.0, nil, 30.0, 25.0], pool: pool),
+    Querious::Columnar::Utf8ViewArray.from_nullable(["east", "west", "east", "east", nil], pool: pool),
+    Querious::Columnar::BooleanArray.from_nullable([true, false, true, nil, false], pool: pool),
+  ] of Querious::Columnar::ColumnArray)
+
+  table = session.register_batches("items", items_schema, [batch])
+  {session, table}
+end
+
+describe "Querious PostgreSQL Wire Protocol v3 Server & Client (Querious::PG)" do
+  it "completes SSLRequest plaintext fallback, StartupMessage, AuthenticationOk, ParameterStatus, and ReadyForQuery" do
+    with_checked_pool do |pool|
+      session, table = build_pg_test_session(pool)
+      server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server.start
+
+      begin
+        client = Querious::PG::WireClient.connect(
+          "127.0.0.1",
+          server.port,
+          user: "alice",
+          database: "analytics",
+          ssl_negotiate: true
+        )
+        begin
+          client.ssl_rejected?.should be_true
+          client.ready_status.should eq('I')
+          client.backend_pid.should be > 0
+          client.server_params["client_encoding"].should eq("UTF8")
+          client.server_params["standard_conforming_strings"].should eq("on")
+          client.server_params["DateStyle"].should eq("ISO, MDY")
+          client.server_params["server_version"].should contain("Querious")
+        ensure
+          client.close
+        end
+      ensure
+        server.stop
+        table.release
+      end
+    end
+  end
+
+  it "enforces cleartext password authentication (SQLSTATE 28P01 on failure, accepts valid password and validator callback)" do
+    with_checked_pool do |pool|
+      session, table = build_pg_test_session(pool)
+
+      # 1. Static password authentication
+      server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0, password: "s3cr3t-password")
+      server.start
+      begin
+        err = expect_raises(Querious::PG::QueryError) do
+          Querious::PG::WireClient.connect("127.0.0.1", server.port, user: "bob", password: "wrong-password")
+        end
+        err.sqlstate.should eq("28P01")
+        err.severity.should eq("ERROR")
+
+        client = Querious::PG::WireClient.connect("127.0.0.1", server.port, user: "bob", password: "s3cr3t-password")
+        begin
+          cols, rows = client.simple_query("SELECT COUNT(*) AS cnt FROM items")
+          cols.should eq(["cnt"])
+          rows.should eq([["5"]])
+        ensure
+          client.close
+        end
+      ensure
+        server.stop
+      end
+
+      # 2. Custom password_validator callback
+      validator = ->(user : String, pwd : String) { user == "admin" && pwd == "letmein" }
+      server2 = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0, password_validator: validator)
+      server2.start
+      begin
+        err = expect_raises(Querious::PG::QueryError) do
+          Querious::PG::WireClient.connect("127.0.0.1", server2.port, user: "guest", password: "letmein")
+        end
+        err.sqlstate.should eq("28P01")
+
+        client = Querious::PG::WireClient.connect("127.0.0.1", server2.port, user: "admin", password: "letmein")
+        begin
+          cols, rows = client.simple_query("SELECT current_user")
+          cols.should eq(["current_user"])
+          rows.should eq([["admin"]])
+        ensure
+          client.close
+        end
+      ensure
+        server2.stop
+        table.release
+      end
+    end
+  end
+
+  it "executes Simple Query ('Q') across Int64, Float64, Utf8View, Boolean, and NULL values with exact Postgres OIDs" do
+    with_checked_pool do |pool|
+      session, table = build_pg_test_session(pool)
+      server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server.start
+
+      begin
+        client = Querious::PG::WireClient.connect("127.0.0.1", server.port)
+        begin
+          cols, rows = client.simple_query("SELECT id, price, region, active FROM items ORDER BY id ASC")
+          cols.should eq(["id", "price", "region", "active"])
+
+          # Verify exact Postgres type OIDs in RowDescription
+          client.last_fields.map(&.type_oid).should eq([
+            Querious::PG::OID_INT8,
+            Querious::PG::OID_FLOAT8,
+            Querious::PG::OID_TEXT,
+            Querious::PG::OID_BOOL,
+          ])
+          client.last_command_tag.should eq("SELECT 5")
+
+          rows.should eq([
+            ["1", "10.5", "east", "t"],
+            ["2", "50.0", "west", "f"],
+            ["3", nil, "east", "t"],
+            ["4", "30.0", "east", nil],
+            ["5", "25.0", nil, "f"],
+          ])
+
+          # Empty query returns EmptyQueryResponse ('I') without error
+          empty_cols, empty_rows = client.simple_query("   ;  ")
+          empty_cols.should be_empty
+          empty_rows.should be_empty
+          client.ready_status.should eq('I')
+        ensure
+          client.close
+        end
+      ensure
+        server.stop
+        table.release
+      end
+    end
+  end
+
+  it "executes Extended Query protocol (Parse -> Bind with $1/$2 -> Describe -> Execute -> Sync -> Close) with filtering, aggregation, and pagination" do
+    with_checked_pool do |pool|
+      session, table = build_pg_test_session(pool)
+      server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server.start
+
+      begin
+        client = Querious::PG::WireClient.connect("127.0.0.1", server.port)
+        begin
+          # 1. Filtered + aggregated extended query with $1 and $2 parameters
+          sql = "SELECT region, SUM(price) AS total, COUNT(*) AS cnt FROM items WHERE region = $1 AND price >= $2 GROUP BY region"
+          cols, rows = client.extended_query(sql, ["east", "10.0"] of String?)
+          cols.should eq(["region", "total", "cnt"])
+          client.last_fields.map(&.type_oid).should eq([
+            Querious::PG::OID_TEXT,
+            Querious::PG::OID_FLOAT8,
+            Querious::PG::OID_INT8,
+          ])
+          rows.should eq([["east", "40.5", "2"]])
+          client.last_command_tag.should eq("SELECT 1")
+
+          # 2. Explicit step-by-step Parse -> Describe('S') -> Bind -> Describe('P') -> Execute (paginated) -> Close -> Sync
+          stmt_sql = "SELECT id, region FROM items WHERE price >= $1 AND active = $2 ORDER BY id ASC"
+          client.send_parse("s1", stmt_sql, [Querious::PG::OID_FLOAT8, Querious::PG::OID_BOOL])
+          client.send_describe('S', "s1")
+          client.send_bind("p1", "s1", ["10.0", "t"] of String?)
+          client.send_describe('P', "p1")
+          client.send_execute("p1", 1) # Fetch 1 row at a time
+          client.send_flush
+
+          # Expect: ParseComplete('1'), ParameterDescription('t'), RowDescription('T'),
+          # BindComplete('2'), RowDescription('T'), DataRow('D'), PortalSuspended('s') or CommandComplete('C')
+          m1 = client.read_message.not_nil!
+          m1[0].should eq('1')
+
+          m2 = client.read_message.not_nil!
+          m2[0].should eq('t')
+          Querious::PG::Wire.parse_parameter_description(m2[1]).should eq([
+            Querious::PG::OID_FLOAT8,
+            Querious::PG::OID_BOOL,
+          ])
+
+          m3 = client.read_message.not_nil!
+          m3[0].should eq('T')
+          Querious::PG::Wire.parse_row_description(m3[1]).map(&.name).should eq(["id", "region"])
+
+          m4 = client.read_message.not_nil!
+          m4[0].should eq('2')
+
+          m5 = client.read_message.not_nil!
+          m5[0].should eq('T')
+
+          m6 = client.read_message.not_nil!
+          m6[0].should eq('D')
+          Querious::PG::Wire.parse_data_row(m6[1]).should eq(["1", "east"])
+
+          m7 = client.read_message.not_nil!
+          m7[0].should eq('s') # PortalSuspended because limit=1 stopped before checking EOF
+
+          # Close portal & prepared statement, then Sync
+          client.send_close('P', "p1")
+          client.send_close('S', "s1")
+          client.send_sync
+          client.flush
+
+          c1 = client.read_message.not_nil!
+          c1[0].should eq('3')
+          c2 = client.read_message.not_nil!
+          c2[0].should eq('3')
+          z = client.read_message.not_nil!
+          z[0].should eq('Z')
+          z[1][0].chr.should eq('I')
+
+          # 3. Verify SQL string quoting / escaping and untouched literal '$1' inside quotes
+          q_cols, q_rows = client.extended_query(
+            "SELECT id FROM items WHERE region = $1 OR region = '$1'",
+            ["O'Brien"] of String?
+          )
+          q_cols.should eq(["id"])
+          q_rows.should be_empty
+        ensure
+          client.close
+        end
+      ensure
+        server.stop
+        table.release
+      end
+    end
+  end
+
+  it "recovers cleanly from SQL syntax and catalog errors on the same TCP connection" do
+    with_checked_pool do |pool|
+      session, table = build_pg_test_session(pool)
+      server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server.start
+
+      begin
+        client = Querious::PG::WireClient.connect("127.0.0.1", server.port)
+        begin
+          # 1. Invalid SQL syntax in Simple Query -> SQLSTATE 42601
+          syntax_err = expect_raises(Querious::PG::QueryError) do
+            client.simple_query("SELECT FROM WHERE ???")
+          end
+          syntax_err.sqlstate.should eq("42601")
+          client.ready_status.should eq('I')
+
+          # 2. Missing table in Simple Query -> SQLSTATE 42P01
+          table_err = expect_raises(Querious::PG::QueryError) do
+            client.simple_query("SELECT * FROM does_not_exist")
+          end
+          table_err.sqlstate.should eq("42P01")
+          client.ready_status.should eq('I')
+
+          # 3. Subsequent Simple Query on the exact same TCP connection succeeds
+          cols, rows = client.simple_query("SELECT COUNT(*) AS cnt FROM items WHERE region = 'east'")
+          cols.should eq(["cnt"])
+          rows.should eq([["3"]])
+
+          # 4. Error in Extended Query followed by Sync recovers cleanly
+          ext_err = expect_raises(Querious::PG::QueryError) do
+            client.extended_query("SELECT * FROM missing_tbl WHERE id = $1", ["1"] of String?)
+          end
+          ext_err.sqlstate.should eq("42P01")
+          client.ready_status.should eq('I')
+
+          # 5. Subsequent Extended Query on the same connection succeeds
+          cols2, rows2 = client.extended_query("SELECT id FROM items WHERE id = $1", ["2"] of String?)
+          cols2.should eq(["id"])
+          rows2.should eq([["2"]])
+        ensure
+          client.close
+        end
+      ensure
+        server.stop
+        table.release
+      end
+    end
+  end
+
+  it "handles psql introspection and session commands (SET, BEGIN/COMMIT/ROLLBACK, version(), current_database(), SHOW)" do
+    with_checked_pool do |pool|
+      session, table = build_pg_test_session(pool)
+      server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server.start
+
+      begin
+        client = Querious::PG::WireClient.connect(
+          "127.0.0.1",
+          server.port,
+          user: "analyst",
+          database: "warehouse"
+        )
+        begin
+          # SET command
+          cols, rows = client.simple_query("SET application_name = 'psql'")
+          cols.should be_empty
+          rows.should be_empty
+          client.last_command_tag.should eq("SET")
+
+          # SHOW reflects SET
+          cols, rows = client.simple_query("SHOW application_name")
+          cols.should eq(["application_name"])
+          rows.should eq([["psql"]])
+
+          # SHOW server_version
+          cols, rows = client.simple_query("SHOW server_version")
+          cols.should eq(["server_version"])
+          rows.size.should eq(1)
+          rows[0][0].not_nil!.should contain("Querious")
+
+          # SELECT version()
+          cols, rows = client.simple_query("SELECT version()")
+          cols.should eq(["version"])
+          rows.size.should eq(1)
+          rows[0][0].not_nil!.should contain("PostgreSQL")
+          rows[0][0].not_nil!.should contain("Querious")
+
+          # SELECT current_database()
+          cols, rows = client.simple_query("SELECT current_database()")
+          cols.should eq(["current_database"])
+          rows.should eq([["warehouse"]])
+
+          # Transaction control no-ops
+          client.simple_query("BEGIN")
+          client.last_command_tag.should eq("BEGIN")
+
+          cols, rows = client.simple_query("SELECT SUM(price) AS total FROM items WHERE region = 'west'")
+          cols.should eq(["total"])
+          rows.should eq([["50.0"]])
+
+          client.simple_query("COMMIT")
+          client.last_command_tag.should eq("COMMIT")
+
+          client.simple_query("ROLLBACK")
+          client.last_command_tag.should eq("ROLLBACK")
+        ensure
+          client.close
+        end
+      ensure
+        server.stop
+        table.release
+      end
+    end
+  end
+
+  it "serves multiple concurrent clients across parallel fibers without leaking off-GC memory" do
+    with_checked_pool do |pool|
+      ctx = Fiber::ExecutionContext::Parallel.new("pgwire-spec", maximum: 2)
+      session, table = build_pg_test_session(pool, ctx)
+      server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0, exec_ctx: ctx)
+      server.start
+
+      begin
+        done = Channel(Tuple(Int32, Array(Array(String?)))).new(4)
+        4.times do |worker_idx|
+          ctx.spawn do
+            c = Querious::PG::WireClient.connect("127.0.0.1", server.port)
+            begin
+              _, r = c.extended_query(
+                "SELECT region, COUNT(*) AS cnt FROM items WHERE region = $1 GROUP BY region",
+                [worker_idx.even? ? "east" : "west"] of String?
+              )
+              done.send({worker_idx, r})
+            ensure
+              c.close
+            end
+          end
+        end
+
+        results = {} of Int32 => Array(Array(String?))
+        4.times do
+          idx, r = done.receive
+          results[idx] = r
+        end
+
+        results[0].should eq([["east", "3"]])
+        results[1].should eq([["west", "1"]])
+        results[2].should eq([["east", "3"]])
+        results[3].should eq([["west", "1"]])
+      ensure
+        server.stop
+        table.release
+      end
+    end
+  end
+
+  it "formats temporal, narrower numeric, and constant columns with accurate Postgres OIDs and accepts CancelRequest cleanly" do
+    with_checked_pool do |pool|
+      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("i32", Querious::Columnar::DataType.int32, nullable: false),
+        Querious::Columnar::Field.new("f32", Querious::Columnar::DataType.float32, nullable: false),
+        Querious::Columnar::Field.new("dt", Querious::Columnar::DataType.date32, nullable: false),
+        Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Second), nullable: false),
+      ])
+
+      # 2026-01-15 = 20468 days since 1970-01-01; 2026-01-15 12:30:45 UTC = 1768480245
+      day_val = (Time.utc(2026, 1, 15) - Time.unix(0)).total_days.to_i32
+      ts_val = Time.utc(2026, 1, 15, 12, 30, 45).to_unix
+
+      batch = Querious::Columnar::RecordBatch.new(schema, [
+        Querious::Columnar::Int32Array.from_values([7_i32], pool: pool),
+        Querious::Columnar::Float32Array.from_values([2.5_f32], pool: pool),
+        Querious::Columnar::Int32Array.from_values([day_val], pool: pool, data_type: Querious::Columnar::DataType.date32),
+        Querious::Columnar::Int64Array.from_values([ts_val], pool: pool, data_type: Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Second)),
+      ] of Querious::Columnar::ColumnArray)
+
+      table = session.register_batches("events", schema, [batch])
+      server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server.start
+
+      begin
+        client = Querious::PG::WireClient.connect("127.0.0.1", server.port)
+        begin
+          cols, rows = client.simple_query("SELECT i32, f32, dt, ts, 42 AS answer FROM events")
+          cols.should eq(["i32", "f32", "dt", "ts", "answer"])
+          client.last_fields.map(&.type_oid).should eq([
+            Querious::PG::OID_INT4,
+            Querious::PG::OID_FLOAT4,
+            Querious::PG::OID_DATE,
+            Querious::PG::OID_TIMESTAMP,
+            Querious::PG::OID_INT8,
+          ])
+          rows.should eq([["7", "2.5", "2026-01-15", "2026-01-15 12:30:45", "42"]])
+
+          # Extended Describe('S') on a non-row-returning command yields NoData ('n')
+          client.send_parse("set_stmt", "SET client_encoding = 'UTF8'")
+          client.send_describe('S', "set_stmt")
+          client.send_sync
+          client.flush
+
+          client.read_message.not_nil![0].should eq('1') # ParseComplete
+          client.read_message.not_nil![0].should eq('t') # ParameterDescription
+          client.read_message.not_nil![0].should eq('n') # NoData
+          client.read_message.not_nil![0].should eq('Z') # ReadyForQuery
+
+          # Send CancelRequest (80877102) on a separate TCP socket
+          cancel_sock = TCPSocket.new("127.0.0.1", server.port)
+          begin
+            cancel_sock.write_bytes(16_i32, IO::ByteFormat::BigEndian)
+            cancel_sock.write_bytes(Querious::PG::CANCEL_REQUEST_CODE, IO::ByteFormat::BigEndian)
+            cancel_sock.write_bytes(client.backend_pid, IO::ByteFormat::BigEndian)
+            cancel_sock.write_bytes(client.backend_secret_key, IO::ByteFormat::BigEndian)
+            cancel_sock.flush
+          ensure
+            cancel_sock.close
+          end
+
+          # Connection stays healthy after CancelRequest when idle
+          _, ping_rows = client.simple_query("SELECT 1")
+          ping_rows.should eq([["1"]])
+        ensure
+          client.close
+        end
+      ensure
+        server.stop
+        table.release
+      end
+    end
+  end
+end
