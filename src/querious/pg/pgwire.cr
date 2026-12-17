@@ -13,17 +13,19 @@ module Querious
     CANCEL_REQUEST_CODE = 80_877_102_i32
 
     # Standard PostgreSQL type OIDs.
-    OID_UNKNOWN   =    0_i32
-    OID_BOOL      =   16_i32
-    OID_BYTEA     =   17_i32
-    OID_INT8      =   20_i32
-    OID_INT2      =   21_i32
-    OID_INT4      =   23_i32
-    OID_TEXT      =   25_i32
-    OID_FLOAT4    =  700_i32
-    OID_FLOAT8    =  701_i32
-    OID_DATE      = 1082_i32
-    OID_TIMESTAMP = 1114_i32
+    OID_UNKNOWN     =    0_i32
+    OID_BOOL        =   16_i32
+    OID_BYTEA       =   17_i32
+    OID_INT8        =   20_i32
+    OID_INT2        =   21_i32
+    OID_INT4        =   23_i32
+    OID_TEXT        =   25_i32
+    OID_FLOAT4      =  700_i32
+    OID_FLOAT8      =  701_i32
+    OID_DATE        = 1082_i32
+    OID_TIMESTAMP   = 1114_i32
+    OID_TIMESTAMPTZ = 1184_i32
+    OID_NUMERIC     = 1700_i32
 
     # Authentication message sub-codes.
     AUTH_OK                 = 0_i32
@@ -51,7 +53,9 @@ module Querious
       when .date32?
         OID_DATE
       when .timestamp?
-        OID_TIMESTAMP
+        data_type.timezone ? OID_TIMESTAMPTZ : OID_TIMESTAMP
+      when .decimal128?
+        OID_NUMERIC
       else
         OID_TEXT
       end
@@ -64,7 +68,7 @@ module Querious
       when OID_INT2 then 2_i16
       when OID_INT4, OID_FLOAT4, OID_DATE
         4_i16
-      when OID_INT8, OID_FLOAT8, OID_TIMESTAMP
+      when OID_INT8, OID_FLOAT8, OID_TIMESTAMP, OID_TIMESTAMPTZ
         8_i16
       else
         -1_i16
@@ -732,7 +736,14 @@ module Querious
           trimmed = value.strip
           parsed = trimmed.to_f64? || raise Error.new("Invalid float parameter value: #{value.inspect}")
           parsed.to_s
-        when OID_TEXT, OID_BYTEA, OID_DATE, OID_TIMESTAMP
+        when OID_NUMERIC
+          trimmed = value.strip
+          if (INT_REGEX.matches?(trimmed) && trimmed.to_i64?) || (FLOAT_REGEX.matches?(trimmed) && trimmed.to_f64?)
+            trimmed
+          else
+            quote_string(value)
+          end
+        when OID_TEXT, OID_BYTEA, OID_DATE, OID_TIMESTAMP, OID_TIMESTAMPTZ
           quote_string(value)
         else
           # Unspecified OID (0): infer literal type unless forced to string.
@@ -851,7 +862,6 @@ module Querious
       getter host : String
       getter port : Int32
       getter server_version : String
-      getter ssl_context : OpenSSL::SSL::Context::Server?
       getter? require_ssl : Bool
       getter auth_provider : Security::AuthProvider?
       getter quota_enforcer : Security::QuotaEnforcer?
@@ -889,6 +899,17 @@ module Querious
       )
         @server = TCPServer.new(@host, port)
         @port = @server.local_address.port
+        PgCatalog.register(@session)
+      end
+
+      def ssl_context : OpenSSL::SSL::Context::Server?
+        @state_mutex.synchronize { @ssl_context }
+      end
+
+      # Hot-swaps the active TLS server context for all newly negotiated SSL
+      # PostgreSQL connections without restarting the listener.
+      def ssl_context=(ctx : OpenSSL::SSL::Context::Server?) : OpenSSL::SSL::Context::Server?
+        @state_mutex.synchronize { @ssl_context = ctx }
       end
 
       def running? : Bool
@@ -957,11 +978,13 @@ module Querious
       end
 
       protected def session_for(tenant_ctx : Security::TenantContext?) : Session
-        if provider = @session_provider
-          provider.call(tenant_ctx)
-        else
-          @session
-        end
+        sess = if provider = @session_provider
+                 provider.call(tenant_ctx)
+               else
+                 @session
+               end
+        PgCatalog.register(sess)
+        sess
       end
 
       protected def next_backend_key : {Int32, Int32}
@@ -1092,16 +1115,22 @@ module Querious
           @database = @server.session.default_catalog_name
           @statement_timeout = @server.query_timeout
           @params = {
-            "server_version"              => @server.server_version,
-            "server_encoding"             => "UTF8",
-            "client_encoding"             => "UTF8",
-            "standard_conforming_strings" => "on",
-            "DateStyle"                   => "ISO, MDY",
-            "TimeZone"                    => "UTC",
-            "integer_datetimes"           => "on",
-            "transaction_isolation"       => "read committed",
-            "querious.tenant_id"          => "default",
-            "querious.project_id"         => "default",
+            "server_version"                => @server.server_version,
+            "server_version_num"            => "160000",
+            "server_encoding"               => "UTF8",
+            "client_encoding"               => "UTF8",
+            "standard_conforming_strings"   => "on",
+            "DateStyle"                     => "ISO, MDY",
+            "TimeZone"                      => "UTC",
+            "integer_datetimes"             => "on",
+            "is_superuser"                  => "off",
+            "search_path"                   => "\"$user\", public",
+            "transaction_isolation"         => "read committed",
+            "transaction_read_only"         => "off",
+            "default_transaction_read_only" => "off",
+            "max_identifier_length"         => "63",
+            "querious.tenant_id"            => "default",
+            "querious.project_id"           => "default",
           }
           if to = @statement_timeout
             @params["statement_timeout"] = to.total_milliseconds.to_i64.to_s
@@ -1308,7 +1337,7 @@ module Querious
             begin
               if meta = try_handle_meta_query(stmt_sql)
                 write_meta_result(meta, send_row_desc: true)
-              elsif executor = @server.query_executor
+              elsif (executor = @server.query_executor) && !PgCatalog.catalog_query?(stmt_sql)
                 rows_sent = stream_executor_to_socket(executor, stmt_sql)
                 Wire.write_command_complete(@socket, "SELECT #{rows_sent}")
               else
@@ -1583,7 +1612,7 @@ module Querious
 
               stream = portal.stream
               unless stream
-                if executor = @server.query_executor
+                if (executor = @server.query_executor) && !PgCatalog.catalog_query?(portal.bound_query)
                   stream = executor.call(portal.bound_query, @tenant_context, cancel)
                 else
                   stream, ctx = execute_local_plan_stream(plan, cancel)
@@ -1609,7 +1638,7 @@ module Querious
             else
               stream = portal.stream
               unless stream
-                if executor = @server.query_executor
+                if (executor = @server.query_executor) && !PgCatalog.catalog_query?(portal.bound_query)
                   stream = executor.call(portal.bound_query, @tenant_context, cancel)
                 else
                   stream, ctx = execute_local_plan_stream(plan, cancel)
@@ -1895,16 +1924,25 @@ module Querious
           if up == "ROLLBACK" || up.starts_with?("ROLLBACK ") || up == "ABORT"
             return MetaResult.new([] of FieldDescription, [] of Array(String?), "ROLLBACK")
           end
+          if up.starts_with?("SAVEPOINT ")
+            return MetaResult.new([] of FieldDescription, [] of Array(String?), "SAVEPOINT")
+          end
+          if up.starts_with?("RELEASE ")
+            return MetaResult.new([] of FieldDescription, [] of Array(String?), "RELEASE")
+          end
 
-          # SET <param> [= | TO] <value>
+          # SET <param> [= | TO] <value> / SET TIME ZONE <value> / SET NAMES <value>
           if up.starts_with?("SET ")
-            if mutate && (m = /\ASET\s+(?:SESSION\s+|LOCAL\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|TO)\s*(.+)\z/i.match(trimmed))
-              key = m[1]
-              val = m[2].strip
-              if val.size >= 2 && ((val.starts_with?('\'') && val.ends_with?('\'')) || (val.starts_with?('"') && val.ends_with?('"')))
-                val = val[1..-2]
+            if mutate
+              if m = /\ASET\s+(?:SESSION\s+|LOCAL\s+)?TIME\s+ZONE\s+(.+)\z/i.match(trimmed)
+                val = strip_sql_quotes(m[1].strip)
+                val = "UTC" if val.upcase == "DEFAULT" || val.upcase == "LOCAL"
+                set_session_param("TimeZone", val)
+              elsif m = /\ASET\s+NAMES\s+(.+)\z/i.match(trimmed)
+                set_session_param("client_encoding", strip_sql_quotes(m[1].strip))
+              elsif m = /\ASET\s+(?:SESSION\s+|LOCAL\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*(?:=|TO)\s*(.+)\z/i.match(trimmed)
+                set_session_param(m[1], strip_sql_quotes(m[2].strip))
               end
-              set_session_param(key, val)
             end
             return MetaResult.new([] of FieldDescription, [] of Array(String?), "SET")
           end
@@ -1933,8 +1971,26 @@ module Querious
             return MetaResult.new([] of FieldDescription, [] of Array(String?), "DISCARD")
           end
 
-          # SHOW <param> / SHOW ALL
-          if m = /\ASHOW\s+([A-Za-z_][A-Za-z0-9_]*)\z/i.match(trimmed)
+          # SHOW TIME ZONE / SHOW TRANSACTION ISOLATION LEVEL / SHOW <param> / SHOW ALL
+          if /\ASHOW\s+TIME\s+ZONE\z/i.matches?(trimmed)
+            val = lookup_session_param("TimeZone")
+            return MetaResult.new(
+              [FieldDescription.new("TimeZone", OID_TEXT, 1_i16)],
+              [[val.as(String?)]],
+              "SHOW"
+            )
+          end
+
+          if /\ASHOW\s+TRANSACTION\s+ISOLATION\s+LEVEL\z/i.matches?(trimmed)
+            val = lookup_session_param("transaction_isolation")
+            return MetaResult.new(
+              [FieldDescription.new("transaction_isolation", OID_TEXT, 1_i16)],
+              [[val.as(String?)]],
+              "SHOW"
+            )
+          end
+
+          if m = /\ASHOW\s+([A-Za-z_][A-Za-z0-9_.]*)\z/i.match(trimmed)
             param = m[1]
             if param.upcase == "ALL"
               fields = [
@@ -1950,9 +2006,9 @@ module Querious
             end
           end
 
-          # Simple FROM-less SELECT introspection queries used by psql & PG drivers
+          # Simple FROM-less SELECT introspection queries used by psql, Grafana & PG drivers
           if up.starts_with?("SELECT ") && !/\bFROM\b/i.matches?(trimmed)
-            if m = /\ASELECT\s+version\s*\(\s*\)(?:\s+AS\s+([A-Za-z_][A-Za-z0-9_]*))?\z/i.match(trimmed)
+            if m = /\ASELECT\s+version\s*\(\s*\)(?:\s+AS\s+"?([A-Za-z_][A-Za-z0-9_]*)"?)?\z/i.match(trimmed)
               col = m[1]? || "version"
               ver = "PostgreSQL #{@server.server_version}"
               return MetaResult.new(
@@ -1962,7 +2018,7 @@ module Querious
               )
             end
 
-            if m = /\ASELECT\s+current_database\s*\(\s*\)(?:\s+AS\s+([A-Za-z_][A-Za-z0-9_]*))?\z/i.match(trimmed)
+            if m = /\ASELECT\s+current_database\s*\(\s*\)(?:\s+AS\s+"?([A-Za-z_][A-Za-z0-9_]*)"?)?\z/i.match(trimmed)
               col = m[1]? || "current_database"
               return MetaResult.new(
                 [FieldDescription.new(col, OID_TEXT, 1_i16)],
@@ -1971,7 +2027,7 @@ module Querious
               )
             end
 
-            if m = /\ASELECT\s+current_schema\s*\(\s*\)(?:\s+AS\s+([A-Za-z_][A-Za-z0-9_]*))?\z/i.match(trimmed)
+            if m = /\ASELECT\s+current_schema\s*\(\s*\)(?:\s+AS\s+"?([A-Za-z_][A-Za-z0-9_]*)"?)?\z/i.match(trimmed)
               col = m[1]? || "current_schema"
               return MetaResult.new(
                 [FieldDescription.new(col, OID_TEXT, 1_i16)],
@@ -1980,7 +2036,18 @@ module Querious
               )
             end
 
-            if m = /\ASELECT\s+(?:current_user|session_user|user)(?:\s*\(\s*\))?(?:\s+AS\s+([A-Za-z_][A-Za-z0-9_]*))?\z/i.match(trimmed)
+            if m = /\ASELECT\s+current_schemas\s*\(\s*(true|false)\s*\)(?:\s+AS\s+"?([A-Za-z_][A-Za-z0-9_]*)"?)?\z/i.match(trimmed)
+              include_implicit = m[1].downcase == "true"
+              col = m[2]? || "current_schemas"
+              val = include_implicit ? "{pg_catalog,#{active_session.default_schema_name}}" : "{#{active_session.default_schema_name}}"
+              return MetaResult.new(
+                [FieldDescription.new(col, OID_TEXT, 1_i16)],
+                [[val.as(String?)]],
+                "SELECT 1"
+              )
+            end
+
+            if m = /\ASELECT\s+(?:current_user|session_user|user)(?:\s*\(\s*\))?(?:\s+AS\s+"?([A-Za-z_][A-Za-z0-9_]*)"?)?\z/i.match(trimmed)
               col = m[1]? || "current_user"
               return MetaResult.new(
                 [FieldDescription.new(col, OID_TEXT, 1_i16)],
@@ -1989,7 +2056,7 @@ module Querious
               )
             end
 
-            if m = /\ASELECT\s+pg_backend_pid\s*\(\s*\)(?:\s+AS\s+([A-Za-z_][A-Za-z0-9_]*))?\z/i.match(trimmed)
+            if m = /\ASELECT\s+pg_backend_pid\s*\(\s*\)(?:\s+AS\s+"?([A-Za-z_][A-Za-z0-9_]*)"?)?\z/i.match(trimmed)
               col = m[1]? || "pg_backend_pid"
               return MetaResult.new(
                 [FieldDescription.new(col, OID_INT4, 1_i16)],
@@ -1998,9 +2065,20 @@ module Querious
               )
             end
 
-            if m = /\ASELECT\s+current_setting\s*\(\s*'([^']+)'\s*\)(?:\s+AS\s+([A-Za-z_][A-Za-z0-9_]*))?\z/i.match(trimmed)
-              col = m[2]? || "current_setting"
-              val = lookup_session_param(m[1])
+            if m = /\ASELECT\s+pg_is_in_recovery\s*\(\s*\)(?:\s+AS\s+"?([A-Za-z_][A-Za-z0-9_]*)"?)?\z/i.match(trimmed)
+              col = m[1]? || "pg_is_in_recovery"
+              return MetaResult.new(
+                [FieldDescription.new(col, OID_BOOL, 1_i16)],
+                [["f".as(String?)]],
+                "SELECT 1"
+              )
+            end
+
+            if m = /\ASELECT\s+(?:pg_catalog\.)?pg_encoding_to_char\s*\(\s*([^)]+?)\s*\)(?:\s+AS\s+"?([A-Za-z_][A-Za-z0-9_]*)"?)?\z/i.match(trimmed)
+              arg = m[1].strip
+              col = m[2]? || "pg_encoding_to_char"
+              code = arg.to_i64? || 6_i64
+              val = PgCatalog.encoding_to_char(code)
               return MetaResult.new(
                 [FieldDescription.new(col, OID_TEXT, 1_i16)],
                 [[val.as(String?)]],
@@ -2008,7 +2086,23 @@ module Querious
               )
             end
 
-            if m = /\ASELECT\s+(\d+)(?:\s+AS\s+([A-Za-z_][A-Za-z0-9_]*))?\z/i.match(trimmed)
+            if m = /\ASELECT\s+(?:pg_catalog\.)?current_setting\s*\(\s*'([^']+)'(?:\s*,\s*(?:true|false))?\s*\)(?:\s*::\s*([A-Za-z0-9_]+))?(?:\s+AS\s+"?([A-Za-z_][A-Za-z0-9_]*)"?)?\z/i.match(trimmed)
+              col = m[3]? || "current_setting"
+              val = lookup_session_param(m[1])
+              cast_type = m[2]?.try(&.downcase)
+              oid = case cast_type
+                    when "int", "int4", "integer" then OID_INT4
+                    when "bigint", "int8"         then OID_INT8
+                    else                               OID_TEXT
+                    end
+              return MetaResult.new(
+                [FieldDescription.new(col, oid, 1_i16)],
+                [[val.as(String?)]],
+                "SELECT 1"
+              )
+            end
+
+            if m = /\ASELECT\s+(\d+)(?:\s+AS\s+"?([A-Za-z_][A-Za-z0-9_]*)"?)?\z/i.match(trimmed)
               col = m[2]? || "?column?"
               return MetaResult.new(
                 [FieldDescription.new(col, OID_INT4, 1_i16)],
@@ -2019,6 +2113,14 @@ module Querious
           end
 
           nil
+        end
+
+        private def strip_sql_quotes(val : String) : String
+          if val.size >= 2 && ((val.starts_with?('\'') && val.ends_with?('\'')) || (val.starts_with?('"') && val.ends_with?('"')))
+            val[1..-2]
+          else
+            val
+          end
         end
 
         private def lookup_session_param(name : String) : String
