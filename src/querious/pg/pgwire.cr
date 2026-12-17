@@ -1,7 +1,9 @@
+require "openssl"
 require "socket"
 require "random/secure"
 require "set"
 require "querious-engine"
+require "querious-metrics"
 
 module Querious
   module PG
@@ -846,6 +848,12 @@ module Querious
       getter host : String
       getter port : Int32
       getter server_version : String
+      getter ssl_context : OpenSSL::SSL::Context::Server?
+      getter? require_ssl : Bool
+      getter auth_provider : Security::AuthProvider?
+      getter quota_enforcer : Security::QuotaEnforcer?
+      getter usage_meter : Security::UsageMeter?
+      getter query_timeout : Time::Span?
 
       @password : String?
       @password_validator : Proc(String, String, Bool)?
@@ -865,6 +873,12 @@ module Querious
         @password_validator : Proc(String, String, Bool)? = nil,
         @exec_ctx : Fiber::ExecutionContext = Fiber::ExecutionContext.default,
         @server_version : String = "16.0 (Querious #{Querious::VERSION})",
+        @ssl_context : OpenSSL::SSL::Context::Server? = nil,
+        @require_ssl : Bool = false,
+        @auth_provider : Security::AuthProvider? = nil,
+        @quota_enforcer : Security::QuotaEnforcer? = nil,
+        @usage_meter : Security::UsageMeter? = nil,
+        @query_timeout : Time::Span? = nil,
       )
         @server = TCPServer.new(@host, port)
         @port = @server.local_address.port
@@ -905,7 +919,7 @@ module Querious
       end
 
       protected def auth_required? : Bool
-        !@password.nil? || !@password_validator.nil?
+        !@password.nil? || !@password_validator.nil? || !@auth_provider.nil?
       end
 
       protected def verify_password(user : String, supplied : String) : Bool
@@ -915,6 +929,23 @@ module Querious
           supplied == expected
         else
           true
+        end
+      end
+
+      protected def authenticate_with_provider(
+        user : String,
+        supplied : String,
+        requested_tenant : String? = nil,
+      ) : Security::TenantContext?
+        if provider = @auth_provider
+          provider.authenticate_password(
+            user,
+            supplied,
+            required_role: Security::Role::Query,
+            requested_tenant: requested_tenant,
+          )
+        else
+          nil
         end
       end
 
@@ -1019,11 +1050,15 @@ module Querious
       # Per-TCP-connection PostgreSQL v3 protocol state machine.
       private class Connection
         @server : Server
-        @socket : TCPSocket
+        @raw_socket : TCPSocket
+        @socket : IO
+        @ssl_active : Bool = false
         @pid : Int32
         @secret_key : Int32
         @user : String = "querious"
         @database : String
+        @tenant_context : Security::TenantContext? = nil
+        @statement_timeout : Time::Span?
         @params : Hash(String, String)
         @statements = {} of String => PreparedStatement
         @portals = {} of String => Portal
@@ -1031,10 +1066,13 @@ module Querious
         @row_buf = IO::Memory.new(256)
         @cell_buf = IO::Memory.new(64)
 
-        def initialize(@server : Server, @socket : TCPSocket)
-          @socket.tcp_nodelay = true
+        def initialize(@server : Server, raw_socket : TCPSocket)
+          @raw_socket = raw_socket
+          @raw_socket.tcp_nodelay = true
+          @socket = raw_socket
           @pid, @secret_key = @server.next_backend_key
           @database = @server.session.default_catalog_name
+          @statement_timeout = @server.query_timeout
           @params = {
             "server_version"              => @server.server_version,
             "server_encoding"             => "UTF8",
@@ -1044,7 +1082,16 @@ module Querious
             "TimeZone"                    => "UTC",
             "integer_datetimes"           => "on",
             "transaction_isolation"       => "read committed",
+            "querious.tenant_id"          => "default",
+            "querious.project_id"         => "default",
           }
+          if to = @statement_timeout
+            @params["statement_timeout"] = to.total_milliseconds.to_i64.to_s
+          end
+        end
+
+        def tenant_id : String
+          @tenant_context.try(&.tenant_id) || "default"
         end
 
         def run : Nil
@@ -1105,6 +1152,8 @@ module Querious
         end
 
         private def perform_startup : Bool
+          requested_tenant : String? = nil
+
           loop do
             pkt = Wire.read_startup_packet(@socket)
             return false unless pkt
@@ -1112,9 +1161,20 @@ module Querious
 
             case code
             when SSL_REQUEST_CODE
-              # Decline SSL cleanly so clients fall back to plaintext TCP.
-              @socket.write_byte('N'.ord.to_u8)
-              @socket.flush
+              if ssl_ctx = @server.ssl_context
+                @socket.write_byte('S'.ord.to_u8)
+                @socket.flush
+                begin
+                  @socket = OpenSSL::SSL::Socket::Server.new(@raw_socket, ssl_ctx, sync_close: true)
+                  @ssl_active = true
+                rescue OpenSSL::SSL::Error | IO::Error
+                  return false
+                end
+              else
+                # Decline SSL cleanly so clients fall back to plaintext TCP.
+                @socket.write_byte('N'.ord.to_u8)
+                @socket.flush
+              end
             when CANCEL_REQUEST_CODE
               if payload.size >= 8
                 r = IO::Memory.new(payload, writable: false)
@@ -1124,6 +1184,11 @@ module Querious
               end
               return false
             when PROTOCOL_VERSION_3
+              if @server.require_ssl? && !@ssl_active
+                Wire.write_error_response(@socket, "SSL connection is required", "28000", "FATAL")
+                @socket.flush
+                return false
+              end
               startup_params = Wire.parse_startup_params(payload)
               @user = startup_params["user"]? || "querious"
               if db = startup_params["database"]?
@@ -1131,6 +1196,9 @@ module Querious
               end
               if app = startup_params["application_name"]?
                 @params["application_name"] = app
+              end
+              if tid = startup_params["tenant_id"]?
+                requested_tenant = tid unless tid.empty?
               end
               break
             else
@@ -1154,14 +1222,40 @@ module Querious
             end
 
             supplied = Wire.read_cstring(IO::Memory.new(payload, writable: false))
-            unless @server.verify_password(@user, supplied)
-              Wire.write_error_response(
-                @socket,
-                "password authentication failed for user \"#{@user}\"",
-                "28P01"
-              )
-              @socket.flush
-              return false
+            if @server.auth_provider
+              begin
+                if ctx = @server.authenticate_with_provider(@user, supplied, requested_tenant)
+                  @tenant_context = ctx
+                  @params["querious.tenant_id"] = ctx.tenant_id
+                  @params["querious.project_id"] = ctx.project_id
+                end
+              rescue ex : Security::AuthenticationError
+                Wire.write_error_response(
+                  @socket,
+                  ex.message || "password authentication failed for user \"#{@user}\"",
+                  "28P01"
+                )
+                @socket.flush
+                return false
+              rescue ex : Security::AuthorizationError
+                Wire.write_error_response(
+                  @socket,
+                  ex.message || "permission denied for user \"#{@user}\"",
+                  "42501"
+                )
+                @socket.flush
+                return false
+              end
+            else
+              unless @server.verify_password(@user, supplied)
+                Wire.write_error_response(
+                  @socket,
+                  "password authentication failed for user \"#{@user}\"",
+                  "28P01"
+                )
+                @socket.flush
+                return false
+              end
             end
           end
 
@@ -1445,7 +1539,8 @@ module Querious
             return
           end
 
-          cancel = CancellationToken.new
+          permit = @server.quota_enforcer.try(&.acquire_query_slot!(tenant_id))
+          cancel = CancellationToken.new(@statement_timeout)
           @server.register_cancel(@pid, @secret_key, cancel)
           begin
             if max_rows <= 0
@@ -1464,12 +1559,14 @@ module Querious
               portal.stream = nil
               stream.each_batch do |batch|
                 begin
+                  cancel.check!
                   rows_sent += emit_batch_rows(batch, 0, Int32::MAX)
                 ensure
                   batch.release
                 end
               end
               portal.exhausted = true
+              @server.usage_meter.try(&.record_query(tenant_id))
               Wire.write_command_complete(@socket, "SELECT #{rows_sent}")
             else
               stream = portal.stream
@@ -1480,6 +1577,7 @@ module Querious
 
               sent = 0_i64
               while sent < max_rows
+                cancel.check!
                 batch = portal.current_batch
                 unless batch
                   batch = next_batch_from_stream(stream)
@@ -1506,6 +1604,7 @@ module Querious
               end
 
               if portal.exhausted
+                @server.usage_meter.try(&.record_query(tenant_id))
                 Wire.write_command_complete(@socket, "SELECT #{sent}")
               else
                 Wire.write_portal_suspended(@socket)
@@ -1516,6 +1615,7 @@ module Querious
             raise ex
           ensure
             @server.unregister_cancel(@pid, @secret_key)
+            permit.try(&.release)
           end
         end
 
@@ -1557,20 +1657,24 @@ module Querious
         end
 
         private def stream_plan_to_socket(plan : LogicalPlan) : Int64
-          cancel = CancellationToken.new
+          permit = @server.quota_enforcer.try(&.acquire_query_slot!(tenant_id))
+          cancel = CancellationToken.new(@statement_timeout)
           @server.register_cancel(@pid, @secret_key, cancel)
           rows_sent = 0_i64
           begin
             stream = @server.session.execute_stream(plan, cancel)
             stream.each_batch do |batch|
               begin
+                cancel.check!
                 rows_sent += emit_batch_rows(batch, 0, Int32::MAX)
               ensure
                 batch.release
               end
             end
+            @server.usage_meter.try(&.record_query(tenant_id))
           ensure
             @server.unregister_cancel(@pid, @secret_key)
+            permit.try(&.release)
           end
           rows_sent
         end
@@ -1764,6 +1868,12 @@ module Querious
 
         private def set_session_param(name : String, value : String) : Nil
           low = name.downcase
+          if low == "statement_timeout"
+            if parsed = parse_pg_timeout(value)
+              server_max = @server.query_timeout
+              @statement_timeout = (server_max && parsed > server_max) ? server_max : parsed
+            end
+          end
           @params.each_key do |k|
             if k.downcase == low
               @params[k] = value
@@ -1771,6 +1881,20 @@ module Querious
             end
           end
           @params[low] = value
+        end
+
+        private def parse_pg_timeout(value : String) : Time::Span?
+          trimmed = value.strip.downcase
+          return nil if trimmed.empty? || trimmed == "0" || trimmed == "0ms" || trimmed == "0s"
+          if m = /\A(\d+)\s*ms\z/.match(trimmed)
+            m[1].to_i64.milliseconds
+          elsif m = /\A(\d+)\s*s\z/.match(trimmed)
+            m[1].to_i64.seconds
+          elsif m = /\A(\d+)\z/.match(trimmed)
+            m[1].to_i64.milliseconds
+          else
+            nil
+          end
         end
 
         private def decode_param_value(raw : Bytes, format_code : Int16, oid : Int32) : String
@@ -1802,6 +1926,14 @@ module Querious
 
         private def send_exception_error(ex : Exception) : Nil
           sqlstate = case ex
+                     when QueryTimeoutError, QueryCancelledError
+                       "57014"
+                     when Security::QuotaExceededError
+                       "53300"
+                     when Security::AuthorizationError
+                       "42501"
+                     when Security::AuthenticationError
+                       "28P01"
                      when SQL::ParseError
                        "42601"
                      when SchemaError
@@ -1829,12 +1961,14 @@ module Querious
       getter backend_pid : Int32 = 0
       getter backend_secret_key : Int32 = 0
       getter? ssl_rejected : Bool = false
+      getter? ssl_active : Bool = false
       getter last_fields : Array(FieldDescription)
       getter last_command_tag : String = ""
       getter last_param_oids : Array(Int32)
       getter ready_status : Char = 'I'
 
-      @socket : TCPSocket
+      @raw_socket : TCPSocket
+      @socket : IO
 
       def self.connect(
         host : String,
@@ -1844,10 +1978,12 @@ module Querious
         password : String? = nil,
         ssl_negotiate : Bool = true,
         application_name : String = "querious-client",
+        ssl_context : OpenSSL::SSL::Context::Client? = nil,
+        tenant_id : String? = nil,
       ) : WireClient
         socket = TCPSocket.new(host, port)
         begin
-          new(socket, user, database, password, ssl_negotiate, application_name)
+          new(socket, user, database, password, ssl_negotiate, application_name, ssl_context, tenant_id)
         rescue ex
           socket.close rescue nil
           raise ex
@@ -1855,14 +1991,18 @@ module Querious
       end
 
       def initialize(
-        @socket : TCPSocket,
+        raw_socket : TCPSocket,
         user : String = "querious",
         database : String = "querious",
         password : String? = nil,
         ssl_negotiate : Bool = true,
         application_name : String = "querious-client",
+        ssl_context : OpenSSL::SSL::Context::Client? = nil,
+        tenant_id : String? = nil,
       )
-        @socket.tcp_nodelay = true
+        @raw_socket = raw_socket
+        @raw_socket.tcp_nodelay = true
+        @socket = raw_socket
         @server_params = {} of String => String
         @last_fields = [] of FieldDescription
         @last_param_oids = [] of Int32
@@ -1874,6 +2014,10 @@ module Querious
           reply = @socket.read_byte || raise IO::EOFError.new("Server closed connection during SSLRequest")
           if reply == 'N'.ord.to_u8
             @ssl_rejected = true
+          elsif reply == 'S'.ord.to_u8
+            ctx = ssl_context || OpenSSL::SSL::Context::Client.new
+            @socket = OpenSSL::SSL::Socket::Client.new(@raw_socket, ctx, sync_close: true)
+            @ssl_active = true
           else
             raise Error.new("Unexpected SSLRequest reply byte: #{reply.chr.inspect}")
           end
@@ -1888,6 +2032,10 @@ module Querious
         Wire.write_cstring(body, database)
         Wire.write_cstring(body, "application_name")
         Wire.write_cstring(body, application_name)
+        if tid = tenant_id
+          Wire.write_cstring(body, "tenant_id")
+          Wire.write_cstring(body, tid)
+        end
         body.write_byte(0_u8)
 
         slice = body.to_slice
