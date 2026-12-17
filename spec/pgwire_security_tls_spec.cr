@@ -182,4 +182,156 @@ describe "Hardened Querious::PG::Server (TLS, AuthProvider, TenantContext, Quota
       pool.used_bytes.should eq(0_i64)
     end
   end
+
+  it "routes PG queries through tenant-scoped session_provider, distributed query_executor, and enforces quota_enforcer query budgets" do
+    pool = Querious::Columnar::MemoryPool.new
+    default_session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+    acme_session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+    beta_session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+
+    schema = Querious::Columnar::Schema.new([
+      Querious::Columnar::Field.new("tenant", Querious::Columnar::DataType.utf8_view, nullable: false),
+      Querious::Columnar::Field.new("val", Querious::Columnar::DataType.int64, nullable: false),
+    ])
+
+    acme_batch = Querious::Columnar::RecordBatch.new(
+      schema,
+      [
+        Querious::Columnar::Utf8ViewArray.from_values(["acme", "acme"], pool: pool),
+        Querious::Columnar::Int64Array.from_values([10_i64, 20_i64], pool: pool),
+      ] of Querious::Columnar::ColumnArray
+    )
+    beta_batch = Querious::Columnar::RecordBatch.new(
+      schema,
+      [
+        Querious::Columnar::Utf8ViewArray.from_values(["beta"], pool: pool),
+        Querious::Columnar::Int64Array.from_values([999_i64], pool: pool),
+      ] of Querious::Columnar::ColumnArray
+    )
+    acme_big_batch = Querious::Columnar::RecordBatch.new(
+      schema,
+      [
+        Querious::Columnar::Utf8ViewArray.from_values(Array(String).new(1_000, "acme"), pool: pool),
+        Querious::Columnar::Int64Array.from_values(Array(Int64).new(1_000) { |i| i.to_i64 }, pool: pool),
+      ] of Querious::Columnar::ColumnArray
+    )
+
+    acme_tbl = acme_session.register_batches("events", schema, [acme_batch])
+    acme_big_tbl = acme_session.register_batches("big_events", schema, [acme_big_batch])
+    beta_tbl = beta_session.register_batches("events", schema, [beta_batch])
+
+    auth = Querious::Security::AuthProvider.new
+    auth.add_api_key("acme-key", "acme", [Querious::Security::Role::Query])
+    auth.add_api_key("beta-key", "beta", [Querious::Security::Role::Query])
+
+    quota = Querious::Security::QuotaEnforcer.new(
+      Querious::Security::QuotaConfig.new(max_query_scan_bytes: 4_000_i64)
+    )
+    meter = Querious::Security::UsageMeter.new
+
+    sessions_by_tenant = {"acme" => acme_session, "beta" => beta_session}
+    provider = Querious::PG::Server::SessionProvider.new do |tctx|
+      tid = tctx.try(&.tenant_id)
+      (tid && sessions_by_tenant[tid]?) || default_session
+    end
+
+    # 1. Server with session_provider + quota_enforcer
+    server = Querious::PG::Server.new(
+      session: default_session,
+      host: "127.0.0.1",
+      port: 0,
+      auth_provider: auth,
+      quota_enforcer: quota,
+      usage_meter: meter,
+      session_provider: provider,
+    )
+    server.start
+
+    begin
+      acme_client = Querious::PG::WireClient.connect(
+        "127.0.0.1", server.port,
+        user: "acme-user", password: "acme-key", ssl_negotiate: false,
+      )
+      beta_client = Querious::PG::WireClient.connect(
+        "127.0.0.1", server.port,
+        user: "beta-user", password: "beta-key", ssl_negotiate: false,
+      )
+      begin
+        # Each tenant sees ONLY its own session's `events` table
+        _, acme_rows = acme_client.simple_query("SELECT SUM(val) FROM events")
+        acme_rows.should eq([["30"]])
+
+        _, beta_rows = beta_client.simple_query("SELECT SUM(val) FROM events")
+        beta_rows.should eq([["999"]])
+
+        # Extended Query also uses tenant-scoped session_provider
+        _, ext_rows = acme_client.extended_query("SELECT val FROM events WHERE val > $1", ["15"])
+        ext_rows.should eq([["20"]])
+
+        # Budget enforcement: scanning 1_000 rows (~16KB > 4KB scan cap) fails with SQLSTATE 53300
+        err = expect_raises(Querious::PG::QueryError) do
+          acme_client.simple_query("SELECT tenant, val FROM big_events")
+        end
+        err.sqlstate.should eq("53300")
+
+        meter.snapshot("acme").queried_bytes.should be > 0_i64
+      ensure
+        acme_client.close
+        beta_client.close
+      end
+    ensure
+      server.stop
+    end
+
+    # 2. Server with distributed query_executor callback
+    exec_calls = [] of {String, String?}
+    exec_mutex = Mutex.new
+    executor = Querious::PG::Server::QueryExecutor.new do |sql, tctx, cancel|
+      tid = tctx.try(&.tenant_id)
+      exec_mutex.synchronize { exec_calls << {sql, tid} }
+      sess = (tid && sessions_by_tenant[tid]?) || default_session
+      sess.execute_stream(sess.sql(sql), cancel)
+    end
+
+    dist_server = Querious::PG::Server.new(
+      session: default_session,
+      host: "127.0.0.1",
+      port: 0,
+      auth_provider: auth,
+      quota_enforcer: quota,
+      session_provider: provider,
+      query_executor: executor,
+    )
+    dist_server.start
+
+    begin
+      c = Querious::PG::WireClient.connect(
+        "127.0.0.1", dist_server.port,
+        user: "beta-user", password: "beta-key", ssl_negotiate: false,
+      )
+      begin
+        cols, rows = c.simple_query("SELECT tenant, val FROM events")
+        cols.should eq(["tenant", "val"])
+        rows.should eq([["beta", "999"]])
+
+        _, ext_rows = c.extended_query("SELECT val FROM events WHERE val = $1", ["999"])
+        ext_rows.should eq([["999"]])
+      ensure
+        c.close
+      end
+
+      exec_mutex.synchronize do
+        exec_calls.size.should eq(2)
+        exec_calls[0][1].should eq("beta")
+        exec_calls[1][1].should eq("beta")
+      end
+    ensure
+      dist_server.stop
+      acme_tbl.release
+      acme_big_tbl.release
+      beta_tbl.release
+    end
+
+    pool.used_bytes.should eq(0_i64)
+  end
 end

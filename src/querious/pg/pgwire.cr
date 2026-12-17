@@ -844,6 +844,9 @@ module Querious
     # - `psql` and driver introspection queries (`SET`, `SHOW`, `BEGIN`/`COMMIT`/`ROLLBACK`,
     #   `SELECT version()`, `SELECT current_database()`, `SELECT current_schema()`, etc.)
     class Server
+      alias SessionProvider = Proc(Querious::Security::TenantContext?, Querious::Session)
+      alias QueryExecutor = Proc(String, Querious::Security::TenantContext?, Querious::CancellationToken, Querious::RecordBatchStream)
+
       getter session : Session
       getter host : String
       getter port : Int32
@@ -854,6 +857,8 @@ module Querious
       getter quota_enforcer : Security::QuotaEnforcer?
       getter usage_meter : Security::UsageMeter?
       getter query_timeout : Time::Span?
+      getter session_provider : SessionProvider?
+      getter query_executor : QueryExecutor?
 
       @password : String?
       @password_validator : Proc(String, String, Bool)?
@@ -879,6 +884,8 @@ module Querious
         @quota_enforcer : Security::QuotaEnforcer? = nil,
         @usage_meter : Security::UsageMeter? = nil,
         @query_timeout : Time::Span? = nil,
+        @session_provider : SessionProvider? = nil,
+        @query_executor : QueryExecutor? = nil,
       )
         @server = TCPServer.new(@host, port)
         @port = @server.local_address.port
@@ -949,6 +956,14 @@ module Querious
         end
       end
 
+      protected def session_for(tenant_ctx : Security::TenantContext?) : Session
+        if provider = @session_provider
+          provider.call(tenant_ctx)
+        else
+          @session
+        end
+      end
+
       protected def next_backend_key : {Int32, Int32}
         pid = @next_pid.add(1)
         secret = Random::Secure.rand(Int32)
@@ -1013,6 +1028,8 @@ module Querious
         getter? empty_query : Bool
 
         property stream : RecordBatchStream?
+        property task_context : TaskContext?
+        property scanned_bytes : Int64 = 0_i64
         property current_batch : Columnar::RecordBatch?
         property current_row_offset : Int32 = 0
         property meta_row_offset : Int32 = 0
@@ -1058,6 +1075,7 @@ module Querious
         @user : String = "querious"
         @database : String
         @tenant_context : Security::TenantContext? = nil
+        @resolved_session : Session? = nil
         @statement_timeout : Time::Span?
         @params : Hash(String, String)
         @statements = {} of String => PreparedStatement
@@ -1092,6 +1110,10 @@ module Querious
 
         def tenant_id : String
           @tenant_context.try(&.tenant_id) || "default"
+        end
+
+        private def active_session : Session
+          @resolved_session ||= @server.session_for(@tenant_context)
         end
 
         def run : Nil
@@ -1259,6 +1281,8 @@ module Querious
             end
           end
 
+          @resolved_session = @server.session_for(@tenant_context)
+
           Wire.write_auth_ok(@socket)
           @params.each do |k, v|
             Wire.write_parameter_status(@socket, k, v)
@@ -1284,10 +1308,12 @@ module Querious
             begin
               if meta = try_handle_meta_query(stmt_sql)
                 write_meta_result(meta, send_row_desc: true)
+              elsif executor = @server.query_executor
+                rows_sent = stream_executor_to_socket(executor, stmt_sql)
+                Wire.write_command_complete(@socket, "SELECT #{rows_sent}")
               else
-                plan = @server.session.sql(stmt_sql).build
-                Wire.write_row_description(@socket, plan.schema)
-                rows_sent = stream_plan_to_socket(plan)
+                plan = active_session.sql(stmt_sql).build
+                rows_sent = stream_plan_to_socket(plan, send_row_desc: true)
                 Wire.write_command_complete(@socket, "SELECT #{rows_sent}")
               end
             rescue ex
@@ -1341,7 +1367,7 @@ module Querious
               stmt_name, trimmed, raw_oids, described_oids, meta_result: meta
             )
           else
-            probe_plan = @server.session.sql(probe_sql).build
+            probe_plan = active_session.sql(probe_sql).build
             @statements[stmt_name] = PreparedStatement.new(
               stmt_name, trimmed, raw_oids, described_oids, schema: probe_plan.schema
             )
@@ -1415,7 +1441,7 @@ module Querious
           end
 
           plan = begin
-            @server.session.sql(bound_sql).build
+            active_session.sql(bound_sql).build
           rescue ex : TypeError
             # If unspecified (0) OIDs caused a numeric inference mismatch against a string
             # column (e.g. code = $1 with "123"), retry quoting unspecified params as strings.
@@ -1424,7 +1450,7 @@ module Querious
                 stmt.query, param_values, stmt.raw_param_oids, force_strings_for_unknown: true
               )
               bound_sql = fallback_sql
-              @server.session.sql(fallback_sql).build
+              active_session.sql(fallback_sql).build
             else
               raise ex
             end
@@ -1555,23 +1581,40 @@ module Querious
                 portal.current_row_offset = 0
               end
 
-              stream = portal.stream || @server.session.execute_stream(plan, cancel)
+              stream = portal.stream
+              unless stream
+                if executor = @server.query_executor
+                  stream = executor.call(portal.bound_query, @tenant_context, cancel)
+                else
+                  stream, ctx = execute_local_plan_stream(plan, cancel)
+                  portal.task_context = ctx
+                end
+              end
               portal.stream = nil
               stream.each_batch do |batch|
                 begin
                   cancel.check!
+                  portal.scanned_bytes += estimate_batch_bytes(batch)
+                  enforce_pg_query_budgets!(portal.task_context, portal.scanned_bytes)
                   rows_sent += emit_batch_rows(batch, 0, Int32::MAX)
                 ensure
                   batch.release
                 end
               end
               portal.exhausted = true
-              @server.usage_meter.try(&.record_query(tenant_id))
+              enforce_pg_query_budgets!(portal.task_context, portal.scanned_bytes)
+              effective_scan = (ctx = portal.task_context) ? Math.max(ctx.scanned_bytes, portal.scanned_bytes) : portal.scanned_bytes
+              @server.usage_meter.try(&.record_query(tenant_id, queried_bytes: effective_scan))
               Wire.write_command_complete(@socket, "SELECT #{rows_sent}")
             else
               stream = portal.stream
               unless stream
-                stream = @server.session.execute_stream(plan, cancel)
+                if executor = @server.query_executor
+                  stream = executor.call(portal.bound_query, @tenant_context, cancel)
+                else
+                  stream, ctx = execute_local_plan_stream(plan, cancel)
+                  portal.task_context = ctx
+                end
                 portal.stream = stream
               end
 
@@ -1585,6 +1628,13 @@ module Querious
                     portal.exhausted = true
                     portal.release
                     break
+                  end
+                  portal.scanned_bytes += estimate_batch_bytes(batch)
+                  begin
+                    enforce_pg_query_budgets!(portal.task_context, portal.scanned_bytes)
+                  rescue ex
+                    batch.release
+                    raise ex
                   end
                   portal.current_batch = batch
                   portal.current_row_offset = 0
@@ -1604,7 +1654,9 @@ module Querious
               end
 
               if portal.exhausted
-                @server.usage_meter.try(&.record_query(tenant_id))
+                enforce_pg_query_budgets!(portal.task_context, portal.scanned_bytes)
+                effective_scan = (ctx = portal.task_context) ? Math.max(ctx.scanned_bytes, portal.scanned_bytes) : portal.scanned_bytes
+                @server.usage_meter.try(&.record_query(tenant_id, queried_bytes: effective_scan))
                 Wire.write_command_complete(@socket, "SELECT #{sent}")
               else
                 Wire.write_portal_suspended(@socket)
@@ -1656,23 +1708,134 @@ module Querious
           handle_extended_error(ex)
         end
 
-        private def stream_plan_to_socket(plan : LogicalPlan) : Int64
+        private def build_task_context(sess : Session, cancel : CancellationToken) : TaskContext
+          quota_cfg = @server.quota_enforcer.try(&.quota_for(tenant_id))
+          scan_limit = (quota_cfg && quota_cfg.max_query_scan_bytes > 0_i64) ? quota_cfg.max_query_scan_bytes : nil
+          mem_limit = (quota_cfg && quota_cfg.max_query_memory_bytes > 0_i64) ? quota_cfg.max_query_memory_bytes : nil
+          TaskContext.new(
+            sess.runtime_env,
+            cancel,
+            max_groups: sess.config.max_groups,
+            query_timeout: @statement_timeout || sess.config.query_timeout,
+            disk_manager: sess.runtime_env.disk_manager,
+            spill_memory_budget: sess.config.spill_memory_budget || sess.runtime_env.spill_memory_budget,
+            scan_bytes_limit: scan_limit,
+            memory_limit_bytes: mem_limit,
+          )
+        end
+
+        private def execute_local_plan_stream(plan : LogicalPlan, cancel : CancellationToken) : {RecordBatchStream, TaskContext}
+          sess = active_session
+          phys = sess.create_physical_plan(plan)
+          if phys.output_partitions > 1
+            phys = Physical::CoalescePartitionsExec.new(phys)
+          end
+          ctx = build_task_context(sess, cancel)
+          {phys.execute(0, ctx), ctx}
+        end
+
+        private def estimate_batch_bytes(batch : Columnar::RecordBatch) : Int64
+          batch.row_count.to_i64 * Math.max(batch.schema.size, 1).to_i64 * 8_i64
+        end
+
+        private def enforce_pg_query_budgets!(ctx : TaskContext?, scanned_bytes : Int64) : Nil
+          ctx.try(&.check_memory_limit!)
+          if qe = @server.quota_enforcer
+            effective_scan = ctx ? Math.max(ctx.scanned_bytes, scanned_bytes) : scanned_bytes
+            query_mem = (ctx && ctx.memory_limit_bytes) ? ctx.memory_pool.used_bytes : 0_i64
+            qe.enforce_query_budgets!(tenant_id, memory_bytes: query_mem, scan_bytes: effective_scan)
+          end
+        end
+
+        private def stream_executor_to_socket(executor : Server::QueryExecutor, sql : String) : Int64
           permit = @server.quota_enforcer.try(&.acquire_query_slot!(tenant_id))
           cancel = CancellationToken.new(@statement_timeout)
           @server.register_cancel(@pid, @secret_key, cancel)
           rows_sent = 0_i64
+          scanned_bytes = 0_i64
+          stream : RecordBatchStream? = nil
+          first_batch : Columnar::RecordBatch? = nil
           begin
-            stream = @server.session.execute_stream(plan, cancel)
-            stream.each_batch do |batch|
+            exec_stream = executor.call(sql, @tenant_context, cancel)
+            stream = exec_stream
+            first_batch = next_batch_from_stream(exec_stream)
+            if fb = first_batch
+              cancel.check!
+              scanned_bytes += estimate_batch_bytes(fb)
+              enforce_pg_query_budgets!(nil, scanned_bytes)
+            end
+            Wire.write_row_description(@socket, exec_stream.schema)
+            if fb = first_batch
+              first_batch = nil
+              begin
+                rows_sent += emit_batch_rows(fb, 0, Int32::MAX)
+              ensure
+                fb.release
+              end
+            end
+            exec_stream.each_batch do |batch|
               begin
                 cancel.check!
+                scanned_bytes += estimate_batch_bytes(batch)
+                enforce_pg_query_budgets!(nil, scanned_bytes)
                 rows_sent += emit_batch_rows(batch, 0, Int32::MAX)
               ensure
                 batch.release
               end
             end
-            @server.usage_meter.try(&.record_query(tenant_id))
+            enforce_pg_query_budgets!(nil, scanned_bytes)
+            @server.usage_meter.try(&.record_query(tenant_id, queried_bytes: scanned_bytes))
           ensure
+            first_batch.try(&.release)
+            stream.try(&.close)
+            @server.unregister_cancel(@pid, @secret_key)
+            permit.try(&.release)
+          end
+          rows_sent
+        end
+
+        private def stream_plan_to_socket(plan : LogicalPlan, send_row_desc : Bool = false) : Int64
+          permit = @server.quota_enforcer.try(&.acquire_query_slot!(tenant_id))
+          cancel = CancellationToken.new(@statement_timeout)
+          @server.register_cancel(@pid, @secret_key, cancel)
+          rows_sent = 0_i64
+          scanned_bytes = 0_i64
+          stream : RecordBatchStream? = nil
+          first_batch : Columnar::RecordBatch? = nil
+          begin
+            exec_stream, ctx = execute_local_plan_stream(plan, cancel)
+            stream = exec_stream
+            first_batch = next_batch_from_stream(exec_stream)
+            if fb = first_batch
+              cancel.check!
+              scanned_bytes += estimate_batch_bytes(fb)
+              enforce_pg_query_budgets!(ctx, scanned_bytes)
+            end
+            Wire.write_row_description(@socket, plan.schema) if send_row_desc
+            if fb = first_batch
+              first_batch = nil
+              begin
+                rows_sent += emit_batch_rows(fb, 0, Int32::MAX)
+              ensure
+                fb.release
+              end
+            end
+            exec_stream.each_batch do |batch|
+              begin
+                cancel.check!
+                scanned_bytes += estimate_batch_bytes(batch)
+                enforce_pg_query_budgets!(ctx, scanned_bytes)
+                rows_sent += emit_batch_rows(batch, 0, Int32::MAX)
+              ensure
+                batch.release
+              end
+            end
+            enforce_pg_query_budgets!(ctx, scanned_bytes)
+            effective_scan = Math.max(ctx.scanned_bytes, scanned_bytes)
+            @server.usage_meter.try(&.record_query(tenant_id, queried_bytes: effective_scan))
+          ensure
+            first_batch.try(&.release)
+            stream.try(&.close)
             @server.unregister_cancel(@pid, @secret_key)
             permit.try(&.release)
           end
@@ -1812,7 +1975,7 @@ module Querious
               col = m[1]? || "current_schema"
               return MetaResult.new(
                 [FieldDescription.new(col, OID_TEXT, 1_i16)],
-                [[@server.session.default_schema_name.as(String?)]],
+                [[active_session.default_schema_name.as(String?)]],
                 "SELECT 1"
               )
             end
@@ -1928,8 +2091,10 @@ module Querious
           sqlstate = case ex
                      when QueryTimeoutError, QueryCancelledError
                        "57014"
-                     when Security::QuotaExceededError
+                     when Security::QuotaExceededError, ScanLimitError
                        "53300"
+                     when MemoryLimitError
+                       "53200"
                      when Security::AuthorizationError
                        "42501"
                      when Security::AuthenticationError
