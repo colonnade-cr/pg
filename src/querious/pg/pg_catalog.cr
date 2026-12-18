@@ -193,8 +193,44 @@ module Querious
       # Returns `true` if `sql` references `information_schema.` or `pg_catalog.`
       # outside single-quoted string literals and SQL comments.
       def self.catalog_query?(sql : String) : Bool
+        # Fast zero-allocation pre-check before stripping quotes/comments & running regex
+        return false unless sql.includes?('.')
+        return false unless contains_ascii_ci?(sql, "information_schema") || contains_ascii_ci?(sql, "pg_catalog")
         stripped = strip_strings_and_comments(sql)
         /(?:\b|")(?:information_schema|pg_catalog)(?:\b|")\s*\./i.matches?(stripped)
+      end
+
+      # Fast zero-allocation ASCII case-insensitive substring check.
+      private def self.contains_ascii_ci?(haystack : String, needle_lower : String) : Bool
+        h_bytes = haystack.to_slice
+        n_bytes = needle_lower.to_slice
+        h_len = h_bytes.size
+        n_len = n_bytes.size
+        return false if n_len == 0 || h_len < n_len
+
+        first_lo = n_bytes[0]
+        first_hi = (first_lo >= 'a'.ord.to_u8 && first_lo <= 'z'.ord.to_u8) ? (first_lo - 32_u8) : first_lo
+        limit = h_len - n_len
+        i = 0
+        while i <= limit
+          b = h_bytes[i]
+          if b == first_lo || b == first_hi
+            matched = true
+            j = 1
+            while j < n_len
+              hb = h_bytes[i + j]
+              hb = hb + 32_u8 if hb >= 'A'.ord.to_u8 && hb <= 'Z'.ord.to_u8
+              if hb != n_bytes[j]
+                matched = false
+                break
+              end
+              j += 1
+            end
+            return true if matched
+          end
+          i += 1
+        end
+        false
       end
 
       # Normalizes PostgreSQL catalog SQL syntax (used by `psql \dt`, `\dn`, `\d`,
@@ -204,43 +240,288 @@ module Querious
       # - `pg_catalog.<udf>(` -> `<udf>(` for registered catalog helper UDFs
       # - `::pg_catalog.regtype` / `::regclass` -> `::text`
       def self.normalize_pg_sql(sql : String) : String
-        out = sql
+        result = sql
 
         # 1. Strip PostgreSQL COLLATE clauses (e.g. `COLLATE pg_catalog.default`)
-        out = out.gsub(/\bCOLLATE\s+(?:pg_catalog\.)?(?:"default"|default|[A-Za-z_][A-Za-z0-9_"]*)/i, "")
+        if contains_ascii_ci?(result, "collate")
+          result = result.gsub(/\bCOLLATE\s+(?:pg_catalog\.)?(?:"default"|default|[A-Za-z_][A-Za-z0-9_"]*)/i, "")
+        end
 
         # 2. Rewrite `OPERATOR(pg_catalog.~)` etc. into plain operator tokens
-        out = out.gsub(/\bOPERATOR\s*\(\s*pg_catalog\.\s*(!~\*|~\*|!~|~)\s*\)/i) { |_, m| " #{m[1]} " }
+        if contains_ascii_ci?(result, "operator")
+          result = result.gsub(/\bOPERATOR\s*\(\s*pg_catalog\.\s*(!~\*|~\*|!~|~)\s*\)/i) { |_, m| " #{m[1]} " }
+        end
 
         # 3. Rewrite PostgreSQL regex operators (`expr !~* pat`, `expr ~* pat`, `expr !~ pat`, `expr ~ pat`)
         #    into calls to `pg_regex_match` / `pg_regex_imatch`.
-        lhs_re = %q{([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)}
-        rhs_re = %q{('(?:[^']|'')*')}
-        out = out.gsub(/#{lhs_re}\s*!~\*\s*#{rhs_re}/) { |_, m| "(NOT pg_regex_imatch(#{m[1]}, #{m[2]}))" }
-        out = out.gsub(/#{lhs_re}\s*~\*\s*#{rhs_re}/) { |_, m| "pg_regex_imatch(#{m[1]}, #{m[2]})" }
-        out = out.gsub(/#{lhs_re}\s*!~\s*#{rhs_re}/) { |_, m| "(NOT pg_regex_match(#{m[1]}, #{m[2]}))" }
-        out = out.gsub(/#{lhs_re}\s*~\s*#{rhs_re}/) { |_, m| "pg_regex_match(#{m[1]}, #{m[2]})" }
+        if result.includes?('~')
+          lhs_re = %q{([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)}
+          rhs_re = %q{('(?:[^']|'')*')}
+          result = result.gsub(/#{lhs_re}\s*!~\*\s*#{rhs_re}/) { |_, m| "(NOT pg_regex_imatch(#{m[1]}, #{m[2]}))" }
+          result = result.gsub(/#{lhs_re}\s*~\*\s*#{rhs_re}/) { |_, m| "pg_regex_imatch(#{m[1]}, #{m[2]})" }
+          result = result.gsub(/#{lhs_re}\s*!~\s*#{rhs_re}/) { |_, m| "(NOT pg_regex_match(#{m[1]}, #{m[2]}))" }
+          result = result.gsub(/#{lhs_re}\s*~\s*#{rhs_re}/) { |_, m| "pg_regex_match(#{m[1]}, #{m[2]})" }
+        end
 
         # 4. Strip `pg_catalog.` qualifier from registered helper UDF calls
-        out = out.gsub(/\bpg_catalog\.(pg_get_userbyid|pg_table_is_visible|pg_relation_is_visible|pg_type_is_visible|pg_relation_is_publishable|format_type|pg_encoding_to_char|quote_ident|pg_get_expr|obj_description|col_description|pg_table_size|array_to_string|pg_get_statisticsobjdef_columns|pg_get_constraintdef|pg_get_indexdef|pg_get_triggerdef|pg_get_ruledef)\s*\(/i) { |_, m| "#{m[1]}(" }
+        if result.includes?('(') && contains_ascii_ci?(result, "pg_catalog.")
+          result = result.gsub(/\bpg_catalog\.(pg_get_userbyid|pg_table_is_visible|pg_relation_is_visible|pg_type_is_visible|pg_relation_is_publishable|format_type|pg_encoding_to_char|quote_ident|pg_get_expr|obj_description|col_description|pg_table_size|array_to_string|pg_get_statisticsobjdef_columns|pg_get_constraintdef|pg_get_indexdef|pg_get_triggerdef|pg_get_ruledef)\s*\(/i) { |_, m| "#{m[1]}(" }
+        end
 
         # 5. Rewrite PostgreSQL regtype/regclass/regnamespace/oid/schema-qualified casts
-        out = out.gsub(/::\s*(?:pg_catalog\.)?(?:regtype|regclass|regnamespace|regproc|regprocedure|regoper|regoperator|regconfig|regdictionary)\b/i, "::text")
-        out = out.gsub(/::\s*(?:pg_catalog\.)?oid\b/i, "::int4")
-        out = out.gsub(/::\s*pg_catalog\./i, "::")
+        if result.includes?("::")
+          result = result.gsub(/::\s*(?:pg_catalog\.)?(?:regtype|regclass|regnamespace|regproc|regprocedure|regoper|regoperator|regconfig|regdictionary)\b/i, "::text")
+          result = result.gsub(/::\s*(?:pg_catalog\.)?oid\b/i, "::int4")
+          result = result.gsub(/::\s*pg_catalog\./i, "::")
+        end
 
         # 6. Normalize string-quoted OID comparisons (`c.oid = '12345'`, `a.attrelid = '12345'`)
-        out = out.gsub(/\b((?:[A-Za-z_][A-Za-z0-9_]*\.)?(?:oid|attrelid|relnamespace|indrelid|conrelid|confrelid|inhrelid|inhparent|tgrelid|polrelid|ev_class|adrelid|objoid|stxrelid|prrelid|prpubid))\s*=\s*'(\d+)'/i) { |_, m| "#{m[1]} = #{m[2]}" }
+        if result.includes?('=') && result.includes?('\'')
+          result = result.gsub(/\b((?:[A-Za-z_][A-Za-z0-9_]*\.)?(?:oid|attrelid|relnamespace|indrelid|conrelid|confrelid|inhrelid|inhparent|tgrelid|polrelid|ev_class|adrelid|objoid|stxrelid|prrelid|prpubid))\s*=\s*'(\d+)'/i) { |_, m| "#{m[1]} = #{m[2]}" }
+        end
 
         # 7. Simplify correlated `psql \d` scalar/array subqueries over empty/default catalog metadata
         #    (`pg_attrdef` defaults, non-default `pg_collation`, `pg_policy` role arrays, `pg_publication` attrs, and `= any(...)`).
-        out = out.gsub(/\(\s*SELECT\s+pg_get_expr\s*\([^)]*\)\s+FROM\s+pg_catalog\.pg_attrdef\s+[^)]+\)/im, "CAST(NULL AS TEXT)")
-        out = out.gsub(/\(\s*SELECT\s+[A-Za-z_][A-Za-z0-9_]*\.collname\s+FROM\s+pg_catalog\.pg_collation\s+[^)]+\)/im, "CAST(NULL AS TEXT)")
-        out = out.gsub(/\barray_to_string\s*\(\s*array\s*\(\s*select\b[^;]+?\)\s*,\s*'[^']*'\s*\)/im, "CAST(NULL AS TEXT)")
-        out = out.gsub(/\(\s*CASE\s+WHEN\s+pr\.prattrs\s+IS\s+NOT\s+NULL\s+THEN\s+\(\s*SELECT\s+string_agg\b.*?\)\s+ELSE\s+NULL\s+END\s*\)/im, "CAST(NULL AS TEXT)")
-        out = out.gsub(/'[^']*'\s*=\s*any\s*\([^)]+\)/i, "false")
+        if result.includes?('(')
+          if contains_ascii_ci?(result, "pg_attrdef")
+            result = result.gsub(/\(\s*SELECT\s+pg_get_expr\s*\([^)]*\)\s+FROM\s+pg_catalog\.pg_attrdef\s+[^)]+\)/im, "CAST(NULL AS TEXT)")
+          end
+          if contains_ascii_ci?(result, "pg_collation")
+            result = result.gsub(/\(\s*SELECT\s+[A-Za-z_][A-Za-z0-9_]*\.collname\s+FROM\s+pg_catalog\.pg_collation\s+[^)]+\)/im, "CAST(NULL AS TEXT)")
+          end
+          if contains_ascii_ci?(result, "array_to_string")
+            result = result.gsub(/\barray_to_string\s*\(\s*array\s*\(\s*select\b[^;]+?\)\s*,\s*'[^']*'\s*\)/im, "CAST(NULL AS TEXT)")
+          end
+          if contains_ascii_ci?(result, "pr.prattrs")
+            result = result.gsub(/\(\s*CASE\s+WHEN\s+pr\.prattrs\s+IS\s+NOT\s+NULL\s+THEN\s+\(\s*SELECT\s+string_agg\b.*?\)\s+ELSE\s+NULL\s+END\s*\)/im, "CAST(NULL AS TEXT)")
+          end
+          if contains_ascii_ci?(result, "any")
+            result = result.gsub(/'[^']*'\s*=\s*any\s*\([^)]+\)/i, "false")
+          end
+        end
 
-        out
+        result
+      end
+
+      FAST_CATALOG_QUERY_RE = /\ASELECT\s+(\*|[A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)\s+FROM\s+(information_schema\.tables|pg_catalog\.pg_tables|information_schema\.schemata|pg_catalog\.pg_namespace)(?:\s+WHERE\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*'((?:[^']|'')*)')?(?:\s+ORDER\s+BY\s+([A-Za-z_][A-Za-z0-9_]*(?:\s+(?:ASC|DESC))?(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:ASC|DESC))?)*))?\s*;?\z/i
+
+      INFO_TABLES_COLS = {
+        "table_catalog" => {0, OID_TEXT},
+        "table_schema"  => {1, OID_TEXT},
+        "table_name"    => {2, OID_TEXT},
+        "table_type"    => {3, OID_TEXT},
+      }
+      INFO_TABLES_ALL = ["table_catalog", "table_schema", "table_name", "table_type"]
+
+      PG_TABLES_COLS = {
+        "schemaname"  => {0, OID_TEXT},
+        "tablename"   => {1, OID_TEXT},
+        "tableowner"  => {2, OID_TEXT},
+        "tablespace"  => {3, OID_TEXT},
+        "hasindexes"  => {4, OID_BOOL},
+        "hasrules"    => {5, OID_BOOL},
+        "hastriggers" => {6, OID_BOOL},
+        "rowsecurity" => {7, OID_BOOL},
+      }
+      PG_TABLES_ALL = ["schemaname", "tablename", "tableowner", "tablespace", "hasindexes", "hasrules", "hastriggers", "rowsecurity"]
+
+      INFO_SCHEMATA_COLS = {
+        "catalog_name" => {0, OID_TEXT},
+        "schema_name"  => {1, OID_TEXT},
+        "schema_owner" => {2, OID_TEXT},
+      }
+      INFO_SCHEMATA_ALL = ["catalog_name", "schema_name", "schema_owner"]
+
+      PG_NAMESPACE_COLS = {
+        "oid"      => {0, OID_INT4},
+        "nspname"  => {1, OID_TEXT},
+        "nspowner" => {2, OID_INT4},
+      }
+      PG_NAMESPACE_ALL = ["oid", "nspname", "nspowner"]
+
+      # Fast zero-fiber live catalog evaluation for simple single-table introspection
+      # queries (`information_schema.tables`, `pg_catalog.pg_tables`,
+      # `information_schema.schemata`, `pg_catalog.pg_namespace`).
+      # Always reads `session.default_catalog` live so newly registered schemas/tables
+      # are immediately visible. Returns `nil` to fall back to the full SQL engine
+      # on any complex query, expression, alias, join, or unknown column.
+      def self.try_fast_catalog_query(
+        sql : String,
+        session : Session,
+      ) : MetaResult?
+        trimmed = sql.strip
+        return nil unless m = FAST_CATALOG_QUERY_RE.match(trimmed)
+
+        select_str = m[1]
+        table_ref = m[2].downcase
+        where_col = m[3]?.try(&.downcase)
+        where_val = m[4]?.try { |v| v.includes?("''") ? v.gsub("''", "'") : v }
+        order_str = m[5]?
+
+        col_map, all_cols = case table_ref
+                            when "information_schema.tables"
+                              {INFO_TABLES_COLS, INFO_TABLES_ALL}
+                            when "pg_catalog.pg_tables"
+                              {PG_TABLES_COLS, PG_TABLES_ALL}
+                            when "information_schema.schemata"
+                              {INFO_SCHEMATA_COLS, INFO_SCHEMATA_ALL}
+                            when "pg_catalog.pg_namespace"
+                              {PG_NAMESPACE_COLS, PG_NAMESPACE_ALL}
+                            else
+                              return nil
+                            end
+
+        # Resolve projected columns
+        proj_names = if select_str == "*"
+                       all_cols
+                     else
+                       select_str.split(',').map(&.strip.downcase)
+                     end
+
+        proj_indices = Array(Int32).new(proj_names.size)
+        fields = Array(FieldDescription).new(proj_names.size)
+        proj_names.each_with_index do |cname, idx|
+          info = col_map[cname]?
+          return nil unless info
+          proj_indices << info[0]
+          fields << FieldDescription.new(cname, info[1], (idx + 1).to_i16)
+        end
+
+        # Validate optional WHERE column
+        where_idx = -1
+        if wc = where_col
+          winfo = col_map[wc]?
+          return nil unless winfo
+          return nil unless winfo[1] == OID_TEXT # only string equality fast-path
+          where_idx = winfo[0]
+        end
+
+        # Validate optional ORDER BY columns
+        order_specs = [] of {Int32, Bool, Int32} # {col_idx, desc?, oid}
+        if os = order_str
+          os.split(',') do |part|
+            toks = part.strip.split
+            return nil if toks.empty? || toks.size > 2
+            oc = toks[0].downcase
+            oinfo = col_map[oc]?
+            return nil unless oinfo
+            desc = toks.size == 2 && toks[1].compare("DESC", case_insensitive: true) == 0
+            order_specs << {oinfo[0], desc, oinfo[1]}
+          end
+        end
+
+        cat = session.default_catalog
+        db_name = if info_sch = cat.schema?("information_schema").as?(InformationSchemaProvider)
+                    info_sch.database_name
+                  else
+                    session.default_catalog_name
+                  end
+        owner = if info_sch = cat.schema?("information_schema").as?(InformationSchemaProvider)
+                  info_sch.owner
+                elsif pg_sch = cat.schema?("pg_catalog").as?(PgCatalogSchemaProvider)
+                  pg_sch.owner
+                else
+                  "querious"
+                end
+
+        # Build live matching rows directly from `session.default_catalog`
+        raw_rows = [] of Array(String?)
+        case table_ref
+        when "information_schema.tables"
+          # Fast filter on table_schema if specified in WHERE
+          if where_idx == 1 && (target_sch = where_val)
+            if sch = cat.schema?(target_sch)
+              ttype = system_schema?(target_sch) ? "VIEW" : "BASE TABLE"
+              sch.table_names.sort.each do |tbl_name|
+                next unless sch.table?(tbl_name)
+                raw_rows << [db_name.as(String?), target_sch.as(String?), tbl_name.as(String?), ttype.as(String?)]
+              end
+            end
+          else
+            cat.schema_names.sort.each do |sch_name|
+              sch = cat.schema?(sch_name)
+              next unless sch
+              ttype = system_schema?(sch_name) ? "VIEW" : "BASE TABLE"
+              next if where_idx == 3 && ttype != where_val
+              next if where_idx == 0 && db_name != where_val
+              sch.table_names.sort.each do |tbl_name|
+                next if where_idx == 2 && tbl_name != where_val
+                next unless sch.table?(tbl_name)
+                raw_rows << [db_name.as(String?), sch_name.as(String?), tbl_name.as(String?), ttype.as(String?)]
+              end
+            end
+          end
+        when "pg_catalog.pg_tables"
+          cat.schema_names.sort.each do |sch_name|
+            next if system_schema?(sch_name)
+            next if where_idx == 0 && sch_name != where_val
+            next if where_idx == 2 && owner != where_val
+            next if where_idx == 3 # tablespace is always NULL
+            sch = cat.schema?(sch_name)
+            next unless sch
+            sch.table_names.sort.each do |tbl_name|
+              next if where_idx == 1 && tbl_name != where_val
+              next unless sch.table?(tbl_name)
+              raw_rows << [
+                sch_name.as(String?),
+                tbl_name.as(String?),
+                owner.as(String?),
+                nil.as(String?),
+                "f".as(String?),
+                "f".as(String?),
+                "f".as(String?),
+                "f".as(String?),
+              ]
+            end
+          end
+        when "information_schema.schemata"
+          cat.schema_names.sort.each do |sch_name|
+            next if where_idx == 0 && db_name != where_val
+            next if where_idx == 1 && sch_name != where_val
+            next if where_idx == 2 && owner != where_val
+            raw_rows << [db_name.as(String?), sch_name.as(String?), owner.as(String?)]
+          end
+        when "pg_catalog.pg_namespace"
+          cat.schema_names.sort.each do |sch_name|
+            next if where_idx == 1 && sch_name != where_val
+            raw_rows << [namespace_oid(sch_name).to_s.as(String?), sch_name.as(String?), DEFAULT_OWNER_OID.to_s.as(String?)]
+          end
+        end
+
+        # Sort if requested (only when > 1 row)
+        if !order_specs.empty? && raw_rows.size > 1
+          raw_rows.sort! do |a, b|
+            cmp = 0
+            order_specs.each do |(cidx, desc, oid)|
+              va = a[cidx]
+              vb = b[cidx]
+              c = if va.nil? && vb.nil?
+                    0
+                  elsif va.nil?
+                    1
+                  elsif vb.nil?
+                    -1
+                  elsif oid == OID_INT4
+                    va.to_i32 <=> vb.to_i32
+                  else
+                    va <=> vb
+                  end
+              c = -c if desc
+              if c != 0
+                cmp = c
+                break
+              end
+            end
+            cmp
+          end
+        end
+
+        out_rows = Array(Array(String?)).new(raw_rows.size) do |r_idx|
+          src = raw_rows[r_idx]
+          Array(String?).new(proj_indices.size) { |p_idx| src[proj_indices[p_idx]] }
+        end
+
+        MetaResult.new(fields, out_rows, "SELECT #{out_rows.size}")
       end
 
       private def self.strip_strings_and_comments(sql : String) : String
@@ -1218,13 +1499,15 @@ module Querious
       class InformationSchemaProvider
         include SchemaProvider
 
+        getter database_name : String
+        getter owner : String
         @tables : Hash(String, TableProvider)
 
-        def initialize(session : Session, database_name : String, owner : String)
+        def initialize(session : Session, @database_name : String, @owner : String)
           @tables = {
-            "tables"   => InformationSchemaTablesTable.new(session, database_name).as(TableProvider),
-            "columns"  => InformationSchemaColumnsTable.new(session, database_name).as(TableProvider),
-            "schemata" => InformationSchemaSchemataTable.new(session, database_name, owner).as(TableProvider),
+            "tables"   => InformationSchemaTablesTable.new(session, @database_name).as(TableProvider),
+            "columns"  => InformationSchemaColumnsTable.new(session, @database_name).as(TableProvider),
+            "schemata" => InformationSchemaSchemataTable.new(session, @database_name, @owner).as(TableProvider),
           }
         end
 
@@ -1240,18 +1523,20 @@ module Querious
       class PgCatalogSchemaProvider
         include SchemaProvider
 
+        getter database_name : String
+        getter owner : String
         @tables : Hash(String, TableProvider)
 
-        def initialize(session : Session, database_name : String, owner : String)
+        def initialize(session : Session, @database_name : String, @owner : String)
           @tables = {
-            "pg_tables"      => PgTablesTable.new(session, owner).as(TableProvider),
+            "pg_tables"      => PgTablesTable.new(session, @owner).as(TableProvider),
             "pg_namespace"   => PgNamespaceTable.new(session).as(TableProvider),
             "pg_class"       => PgClassTable.new(session).as(TableProvider),
             "pg_attribute"   => PgAttributeTable.new(session).as(TableProvider),
             "pg_type"        => PgTypeTable.new.as(TableProvider),
-            "pg_database"    => PgDatabaseTable.new(database_name).as(TableProvider),
+            "pg_database"    => PgDatabaseTable.new(@database_name).as(TableProvider),
             "pg_am"          => PgAmTable.new.as(TableProvider),
-            "pg_roles"       => PgRolesTable.new(owner).as(TableProvider),
+            "pg_roles"       => PgRolesTable.new(@owner).as(TableProvider),
             "pg_collation"   => PgCollationTable.new.as(TableProvider),
             "pg_attrdef"     => EmptyCatalogTable.new("pg_catalog.pg_attrdef", Columnar::Schema.new([
               Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),

@@ -192,19 +192,54 @@ module Querious
       # Reads a typed message `[type: UInt8][len: Int32][payload]`.
       # Returns `nil` on clean EOF before the type byte.
       def read_typed_message(io : IO) : {Char, Bytes}?
-        type_byte = io.read_byte
-        return nil unless type_byte
-        len = io.read_bytes(Int32, IO::ByteFormat::BigEndian)
+        hdr = uninitialized UInt8[5]
+        filled = 0
+        while filled < 5
+          n = io.read(hdr.to_slice[filled..])
+          return nil if n == 0 && filled == 0
+          raise IO::EOFError.new("Unexpected EOF while reading PostgreSQL message header") if n == 0
+          filled += n
+        end
+        len = IO::ByteFormat::BigEndian.decode(Int32, hdr.to_slice[1, 4])
         raise Error.new("Invalid PostgreSQL message length: #{len}") if len < 4
         body_len = len - 4
-        payload = Bytes.new(body_len)
+        payload = body_len > 0 ? Bytes.new(body_len) : Bytes.empty
         io.read_fully(payload) if body_len > 0
-        {type_byte.chr, payload}
+        {hdr[0].chr, payload}
+      end
+
+      # Reads a typed message reusing `scratch` to avoid per-message `Bytes` allocations.
+      # Returns `{type_char, payload_slice, scratch_buf}` or `nil` on clean EOF.
+      def read_typed_message_into(io : IO, scratch : Bytes) : {Char, Bytes, Bytes}?
+        hdr = uninitialized UInt8[5]
+        filled = 0
+        while filled < 5
+          n = io.read(hdr.to_slice[filled..])
+          return nil if n == 0 && filled == 0
+          raise IO::EOFError.new("Unexpected EOF while reading PostgreSQL message header") if n == 0
+          filled += n
+        end
+        len = IO::ByteFormat::BigEndian.decode(Int32, hdr.to_slice[1, 4])
+        raise Error.new("Invalid PostgreSQL message length: #{len}") if len < 4
+        body_len = len - 4
+        if body_len == 0
+          return {hdr[0].chr, Bytes.empty, scratch}
+        end
+        buf = scratch
+        if body_len > buf.size
+          new_cap = Math.max(body_len, buf.size * 2)
+          buf = Bytes.new(new_cap)
+        end
+        payload = buf[0, body_len]
+        io.read_fully(payload)
+        {hdr[0].chr, payload, buf}
       end
 
       def write_message(io : IO, type : Char, payload : Bytes = Bytes.empty) : Nil
-        io.write_byte(type.ord.to_u8)
-        io.write_bytes((payload.size + 4).to_i32, IO::ByteFormat::BigEndian)
+        hdr = uninitialized UInt8[5]
+        hdr[0] = type.ord.to_u8
+        IO::ByteFormat::BigEndian.encode((payload.size + 4).to_i32, hdr.to_slice[1, 4])
+        io.write(hdr.to_slice)
         io.write(payload) unless payload.empty?
       end
 
@@ -241,9 +276,8 @@ module Querious
       end
 
       def write_ready_for_query(io : IO, status : Char = 'I') : Nil
-        write_message(io, 'Z') do |buf|
-          buf.write_byte(status.ord.to_u8)
-        end
+        msg = StaticArray['Z'.ord.to_u8, 0_u8, 0_u8, 0_u8, 5_u8, status.ord.to_u8]
+        io.write(msg.to_slice)
       end
 
       def write_row_description(io : IO, fields : Array(FieldDescription)) : Nil
@@ -289,6 +323,273 @@ module Querious
             end
           end
         end
+      end
+
+      # Column encoding kind hoisted once per batch to avoid per-cell union dispatch.
+      private enum CellEncKind : UInt8
+        BoolText
+        Utf8Text
+        Int64Text
+        Int32Text
+        Int16Text
+        Int8Text
+        Uint64Text
+        Uint32Text
+        Uint16Text
+        Uint8Text
+        Float64Text
+        Float32Text
+        Date32Text
+        TimestampText
+        BinaryGeneric
+      end
+
+      private struct ColEncoder
+        getter col : Columnar::ColumnArray
+        getter kind : CellEncKind
+        getter? is_const : Bool
+        getter? has_nulls : Bool
+
+        def initialize(@col : Columnar::ColumnArray, @kind : CellEncKind, @is_const : Bool, @has_nulls : Bool)
+        end
+      end
+
+      private def build_col_encoders(
+        cols : Array(Columnar::ColumnArray),
+        result_formats : Array(Int16)?,
+      ) : Array(ColEncoder)
+        Array(ColEncoder).new(cols.size) do |col_idx|
+          raw_col = cols[col_idx]
+          is_const = false
+          eff_col = raw_col
+          while eff_col.is_a?(Columnar::ConstantArray)
+            is_const = true
+            eff_col = eff_col.value
+          end
+          has_nulls = !eff_col.validity.nil?
+          fmt = resolve_format_code(result_formats, col_idx)
+          kind = if fmt == 1_i16
+                   CellEncKind::BinaryGeneric
+                 else
+                   case eff_col
+                   when Columnar::BooleanArray  then CellEncKind::BoolText
+                   when Columnar::Utf8ViewArray then CellEncKind::Utf8Text
+                   when Columnar::Int64Array
+                     eff_col.data_type.kind.timestamp? ? CellEncKind::TimestampText : CellEncKind::Int64Text
+                   when Columnar::Int32Array
+                     eff_col.data_type.kind.date32? ? CellEncKind::Date32Text : CellEncKind::Int32Text
+                   when Columnar::Int16Array   then CellEncKind::Int16Text
+                   when Columnar::Int8Array    then CellEncKind::Int8Text
+                   when Columnar::UInt64Array  then CellEncKind::Uint64Text
+                   when Columnar::UInt32Array  then CellEncKind::Uint32Text
+                   when Columnar::UInt16Array  then CellEncKind::Uint16Text
+                   when Columnar::UInt8Array   then CellEncKind::Uint8Text
+                   when Columnar::Float64Array then CellEncKind::Float64Text
+                   when Columnar::Float32Array then CellEncKind::Float32Text
+                   else
+                     raise UnsupportedError.new("PG wire text encoding does not support #{eff_col.class}")
+                   end
+                 end
+          ColEncoder.new(eff_col, kind, is_const, has_nulls)
+        end
+      end
+
+      @[AlwaysInline]
+      private def write_be32(buf : IO::Memory, val : Int32) : Nil
+        b = uninitialized UInt8[4]
+        IO::ByteFormat::BigEndian.encode(val, b.to_slice)
+        buf.write(b.to_slice)
+      end
+
+      @[AlwaysInline]
+      private def write_i64_text_cell(out_buf : IO::Memory, val : Int64) : Nil
+        # Format Int64 in base-10 directly into a 28-byte stack buffer (4-byte len prefix + up to 20 digits)
+        tmp = uninitialized UInt8[28]
+        pos = 28
+        neg = val < 0
+        u = neg ? (0_u64 &- val.to_u64!) : val.to_u64!
+        if u == 0_u64
+          pos -= 1
+          tmp[pos] = '0'.ord.to_u8
+        else
+          while u > 0_u64
+            pos -= 1
+            tmp[pos] = ('0'.ord.to_u8 + (u % 10_u64).to_u8)
+            u //= 10_u64
+          end
+        end
+        if neg
+          pos -= 1
+          tmp[pos] = '-'.ord.to_u8
+        end
+        digits_len = 28 - pos
+        hdr_pos = pos - 4
+        IO::ByteFormat::BigEndian.encode(digits_len.to_i32, tmp.to_slice[hdr_pos, 4])
+        out_buf.write(tmp.to_slice[hdr_pos, digits_len + 4])
+      end
+
+      @[AlwaysInline]
+      private def write_u64_text_cell(out_buf : IO::Memory, val : UInt64) : Nil
+        tmp = uninitialized UInt8[28]
+        pos = 28
+        u = val
+        if u == 0_u64
+          pos -= 1
+          tmp[pos] = '0'.ord.to_u8
+        else
+          while u > 0_u64
+            pos -= 1
+            tmp[pos] = ('0'.ord.to_u8 + (u % 10_u64).to_u8)
+            u //= 10_u64
+          end
+        end
+        digits_len = 28 - pos
+        hdr_pos = pos - 4
+        IO::ByteFormat::BigEndian.encode(digits_len.to_i32, tmp.to_slice[hdr_pos, 4])
+        out_buf.write(tmp.to_slice[hdr_pos, digits_len + 4])
+      end
+
+      NULL_CELL_BYTES  = StaticArray[0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8]
+      BOOL_TRUE_BYTES  = StaticArray[0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 't'.ord.to_u8]
+      BOOL_FALSE_BYTES = StaticArray[0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 'f'.ord.to_u8]
+      ZERO_LEN_BYTES   = StaticArray[0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8]
+
+      @[AlwaysInline]
+      private def write_encoded_row(
+        out_buf : IO::Memory,
+        cell_buf : IO::Memory,
+        encoders : Array(ColEncoder),
+        phys_row : Int32,
+      ) : Nil
+        msg_start = out_buf.pos
+        # Write 7-byte DataRow header: 'D', placeholder len(4), col_count(2)
+        hdr = uninitialized UInt8[7]
+        hdr[0] = 'D'.ord.to_u8
+        hdr[1] = 0_u8
+        hdr[2] = 0_u8
+        hdr[3] = 0_u8
+        hdr[4] = 0_u8
+        IO::ByteFormat::BigEndian.encode(encoders.size.to_i16, hdr.to_slice[5, 2])
+        out_buf.write(hdr.to_slice)
+
+        encoders.each do |enc|
+          row = enc.is_const? ? 0 : phys_row
+          col = enc.col
+          if enc.has_nulls? && col.null?(row)
+            out_buf.write(NULL_CELL_BYTES.to_slice)
+            next
+          end
+
+          case enc.kind
+          when .bool_text?
+            b = col.unsafe_as(Columnar::BooleanArray).raw_value(row)
+            out_buf.write((b ? BOOL_TRUE_BYTES : BOOL_FALSE_BYTES).to_slice)
+          when .utf8_text?
+            bytes = col.unsafe_as(Columnar::Utf8ViewArray).raw_bytes(row)
+            write_be32(out_buf, bytes.size.to_i32)
+            out_buf.write(bytes) unless bytes.empty?
+          when .int64_text?
+            write_i64_text_cell(out_buf, col.unsafe_as(Columnar::Int64Array).values_ptr[row])
+          when .int32_text?
+            write_i64_text_cell(out_buf, col.unsafe_as(Columnar::Int32Array).values_ptr[row].to_i64)
+          when .int16_text?
+            write_i64_text_cell(out_buf, col.unsafe_as(Columnar::Int16Array).values_ptr[row].to_i64)
+          when .int8_text?
+            write_i64_text_cell(out_buf, col.unsafe_as(Columnar::Int8Array).values_ptr[row].to_i64)
+          when .uint64_text?
+            write_u64_text_cell(out_buf, col.unsafe_as(Columnar::UInt64Array).values_ptr[row])
+          when .uint32_text?
+            write_u64_text_cell(out_buf, col.unsafe_as(Columnar::UInt32Array).values_ptr[row].to_u64)
+          when .uint16_text?
+            write_u64_text_cell(out_buf, col.unsafe_as(Columnar::UInt16Array).values_ptr[row].to_u64)
+          when .uint8_text?
+            write_u64_text_cell(out_buf, col.unsafe_as(Columnar::UInt8Array).values_ptr[row].to_u64)
+          when .float64_text?
+            len_pos = out_buf.pos
+            out_buf.write(ZERO_LEN_BYTES.to_slice)
+            cell_start = out_buf.pos
+            format_float(col.unsafe_as(Columnar::Float64Array).values_ptr[row], out_buf)
+            cell_len = (out_buf.pos - cell_start).to_i32
+            IO::ByteFormat::BigEndian.encode(cell_len, Slice.new(out_buf.buffer + len_pos, 4))
+          when .float32_text?
+            len_pos = out_buf.pos
+            out_buf.write(ZERO_LEN_BYTES.to_slice)
+            cell_start = out_buf.pos
+            format_float(col.unsafe_as(Columnar::Float32Array).values_ptr[row], out_buf)
+            cell_len = (out_buf.pos - cell_start).to_i32
+            IO::ByteFormat::BigEndian.encode(cell_len, Slice.new(out_buf.buffer + len_pos, 4))
+          when .date32_text?
+            len_pos = out_buf.pos
+            out_buf.write(ZERO_LEN_BYTES.to_slice)
+            cell_start = out_buf.pos
+            days = col.unsafe_as(Columnar::Int32Array).values_ptr[row].to_i64
+            Time.unix(days * 86_400_i64).to_s(out_buf, "%Y-%m-%d")
+            cell_len = (out_buf.pos - cell_start).to_i32
+            IO::ByteFormat::BigEndian.encode(cell_len, Slice.new(out_buf.buffer + len_pos, 4))
+          when .timestamp_text?
+            len_pos = out_buf.pos
+            out_buf.write(ZERO_LEN_BYTES.to_slice)
+            cell_start = out_buf.pos
+            arr = col.unsafe_as(Columnar::Int64Array)
+            format_timestamp(arr.values_ptr[row], arr.data_type.time_unit, out_buf)
+            cell_len = (out_buf.pos - cell_start).to_i32
+            IO::ByteFormat::BigEndian.encode(cell_len, Slice.new(out_buf.buffer + len_pos, 4))
+          else # BinaryGeneric
+            write_column_cell_binary(out_buf, cell_buf, col, row)
+          end
+        end
+
+        msg_len = (out_buf.pos - msg_start - 1).to_i32
+        IO::ByteFormat::BigEndian.encode(msg_len, Slice.new(out_buf.buffer + msg_start + 1, 4))
+      end
+
+      # Batched zero-alloc encoder emitting up to `limit` logical rows from `batch`
+      # into `io` in large 60 KiB chunks via `out_buf`.
+      def write_batch_data_rows(
+        io : IO,
+        batch : Columnar::RecordBatch,
+        start_offset : Int32,
+        limit : Int32,
+        out_buf : IO::Memory,
+        cell_buf : IO::Memory,
+        result_formats : Array(Int16)? = nil,
+      ) : Int32
+        encoders = build_col_encoders(batch.columns, result_formats)
+        out_buf.clear
+        emitted = 0
+
+        if sel = batch.selection
+          sel_ptr = sel.indices_ptr
+          total = sel.length
+          idx = start_offset
+          while idx < total && emitted < limit
+            write_encoded_row(out_buf, cell_buf, encoders, sel_ptr[idx].to_i32)
+            idx += 1
+            emitted += 1
+            if out_buf.pos >= 56_000
+              io.write(out_buf.to_slice)
+              out_buf.clear
+            end
+          end
+        else
+          total = batch.physical_row_count
+          r = start_offset
+          while r < total && emitted < limit
+            write_encoded_row(out_buf, cell_buf, encoders, r)
+            r += 1
+            emitted += 1
+            if out_buf.pos >= 56_000
+              io.write(out_buf.to_slice)
+              out_buf.clear
+            end
+          end
+        end
+
+        if out_buf.pos > 0
+          io.write(out_buf.to_slice)
+          out_buf.clear
+        end
+        emitted
       end
 
       # Encodes a single physical row from a `RecordBatch` into a PostgreSQL
@@ -571,18 +872,35 @@ module Querious
       end
 
       def parse_data_row(payload : Bytes) : Array(String?)
-        reader = IO::Memory.new(payload, writable: false)
-        count = reader.read_bytes(Int16, IO::ByteFormat::BigEndian).to_i32
+        ptr = payload.to_unsafe
+        total = payload.size
+        raise IO::EOFError.new("Truncated DataRow header") if total < 2
+        count = IO::ByteFormat::BigEndian.decode(Int16, Slice.new(ptr, 2)).to_i32
+        pos = 2
         Array(String?).new(count) do
-          len = reader.read_bytes(Int32, IO::ByteFormat::BigEndian)
+          raise IO::EOFError.new("Truncated DataRow field length") if pos + 4 > total
+          len = IO::ByteFormat::BigEndian.decode(Int32, Slice.new(ptr + pos, 4))
+          pos += 4
           if len < 0
             nil
           elsif len == 0
             ""
           else
-            buf = Bytes.new(len)
-            reader.read_fully(buf)
-            String.new(buf)
+            raise IO::EOFError.new("Truncated DataRow field payload") if pos + len > total
+            val = if len == 1
+                    b = ptr[pos]
+                    if b == 't'.ord.to_u8
+                      "t"
+                    elsif b == 'f'.ord.to_u8
+                      "f"
+                    else
+                      String.new(ptr + pos, 1)
+                    end
+                  else
+                    String.new(ptr + pos, len)
+                  end
+            pos += len
+            val
           end
         end
       end
@@ -1196,10 +1514,13 @@ module Querious
         @in_error_state = false
         @row_buf = IO::Memory.new(256)
         @cell_buf = IO::Memory.new(64)
+        @out_buf = IO::Memory.new(65_536)
 
         def initialize(@server : Server, raw_socket : TCPSocket)
           @raw_socket = raw_socket
           @raw_socket.tcp_nodelay = true
+          @raw_socket.sync = false
+          @raw_socket.buffer_size = 65_536
           @socket = raw_socket
           @pid, @secret_key = @server.next_backend_key
           @database = @server.session.default_catalog_name
@@ -1306,7 +1627,10 @@ module Querious
                 @socket.write_byte('S'.ord.to_u8)
                 @socket.flush
                 begin
-                  @socket = OpenSSL::SSL::Socket::Server.new(@raw_socket, ssl_ctx, sync_close: true)
+                  ssl = OpenSSL::SSL::Socket::Server.new(@raw_socket, ssl_ctx, sync_close: true)
+                  ssl.sync = false
+                  ssl.buffer_size = 65_536
+                  @socket = ssl
                   @ssl_active = true
                 rescue OpenSSL::SSL::Error | IO::Error
                   return false
@@ -1428,10 +1752,15 @@ module Querious
               if meta = try_handle_meta_query(stmt_sql)
                 write_meta_result(meta, send_row_desc: true)
               elsif PgCatalog.catalog_query?(stmt_sql)
-                norm_sql = PgCatalog.normalize_pg_sql(stmt_sql)
-                plan = active_session.sql(norm_sql).build
-                rows_sent = stream_plan_to_socket(plan, send_row_desc: true)
-                Wire.write_command_complete(@socket, "SELECT #{rows_sent}")
+                if @server.quota_enforcer.nil? && @server.usage_meter.nil? &&
+                   (fast_meta = PgCatalog.try_fast_catalog_query(stmt_sql, active_session))
+                  write_meta_result(fast_meta, send_row_desc: true)
+                else
+                  norm_sql = PgCatalog.normalize_pg_sql(stmt_sql)
+                  plan = active_session.sql(norm_sql).build
+                  rows_sent = stream_plan_to_socket(plan, send_row_desc: true)
+                  Wire.write_command_complete(@socket, "SELECT #{rows_sent}")
+                end
               elsif executor = @server.query_executor
                 rows_sent = stream_executor_to_socket(executor, stmt_sql)
                 Wire.write_command_complete(@socket, "SELECT #{rows_sent}")
@@ -1988,40 +2317,61 @@ module Querious
           limit : Int32,
           result_formats : Array(Int16)? = nil,
         ) : Int32
-          emitted = 0
-          if sel = batch.selection
-            sel_ptr = sel.indices_ptr
-            total = sel.length
-            idx = start_offset
-            while idx < total && emitted < limit
-              Wire.write_data_row_batch(@socket, batch, sel_ptr[idx].to_i32, @row_buf, @cell_buf, result_formats)
-              idx += 1
-              emitted += 1
-            end
-          else
-            total = batch.physical_row_count
-            r = start_offset
-            while r < total && emitted < limit
-              Wire.write_data_row_batch(@socket, batch, r, @row_buf, @cell_buf, result_formats)
-              r += 1
-              emitted += 1
-            end
-          end
-          emitted
+          Wire.write_batch_data_rows(@socket, batch, start_offset, limit, @out_buf, @cell_buf, result_formats)
         end
 
         private def write_meta_result(meta : MetaResult, send_row_desc : Bool) : Nil
+          @out_buf.clear
           if meta.returns_rows?
-            Wire.write_row_description(@socket, meta.fields) if send_row_desc
-            meta.rows.each { |row| Wire.write_data_row_strings(@socket, row) }
+            if send_row_desc
+              Wire.write_row_description(@out_buf, meta.fields)
+            end
+            meta.rows.each do |row|
+              msg_start = @out_buf.pos
+              hdr = uninitialized UInt8[7]
+              hdr[0] = 'D'.ord.to_u8
+              hdr[1] = 0_u8
+              hdr[2] = 0_u8
+              hdr[3] = 0_u8
+              hdr[4] = 0_u8
+              IO::ByteFormat::BigEndian.encode(row.size.to_i16, hdr.to_slice[5, 2])
+              @out_buf.write(hdr.to_slice)
+              row.each do |val|
+                if val.nil?
+                  @out_buf.write(Wire::NULL_CELL_BYTES.to_slice)
+                else
+                  slice = val.to_slice
+                  lb = uninitialized UInt8[4]
+                  IO::ByteFormat::BigEndian.encode(slice.size.to_i32, lb.to_slice)
+                  @out_buf.write(lb.to_slice)
+                  @out_buf.write(slice) unless slice.empty?
+                end
+              end
+              msg_len = (@out_buf.pos - msg_start - 1).to_i32
+              IO::ByteFormat::BigEndian.encode(msg_len, Slice.new(@out_buf.buffer + msg_start + 1, 4))
+            end
           end
-          Wire.write_command_complete(@socket, meta.command_tag)
+          Wire.write_command_complete(@out_buf, meta.command_tag)
+          @socket.write(@out_buf.to_slice)
+          @out_buf.clear
         end
 
         # Recognizes common `psql` and PostgreSQL driver introspection/session commands.
         private def try_handle_meta_query(sql : String, mutate : Bool = true) : MetaResult?
           trimmed = sql.strip.rstrip(';').strip
           return nil if trimmed.empty?
+
+          # Fast reject normal SELECT ... FROM ... queries without allocating `trimmed.upcase`
+          first = trimmed.byte_at(0)
+          if (first == 'S'.ord.to_u8 || first == 's'.ord.to_u8) && trimmed.bytesize > 12
+            b1 = trimmed.byte_at(1)
+            if b1 == 'E'.ord.to_u8 || b1 == 'e'.ord.to_u8
+              b2 = trimmed.byte_at(2)
+              if (b2 == 'L'.ord.to_u8 || b2 == 'l'.ord.to_u8) && has_sql_from_keyword?(trimmed)
+                return nil
+              end
+            end
+          end
 
           up = trimmed.upcase
 
@@ -2226,6 +2576,37 @@ module Querious
           nil
         end
 
+        private def has_sql_from_keyword?(sql : String) : Bool
+          bytes = sql.to_slice
+          len = bytes.size
+          i = 6
+          while i + 4 <= len
+            b0 = bytes[i]
+            if b0 == 'F'.ord.to_u8 || b0 == 'f'.ord.to_u8
+              b1 = bytes[i + 1]
+              b2 = bytes[i + 2]
+              b3 = bytes[i + 3]
+              if (b1 == 'R'.ord.to_u8 || b1 == 'r'.ord.to_u8) &&
+                 (b2 == 'O'.ord.to_u8 || b2 == 'o'.ord.to_u8) &&
+                 (b3 == 'M'.ord.to_u8 || b3 == 'm'.ord.to_u8)
+                prev_ok = i == 0 || !ascii_ident_byte?(bytes[i - 1])
+                next_ok = (i + 4 == len) || !ascii_ident_byte?(bytes[i + 4])
+                return true if prev_ok && next_ok
+              end
+            end
+            i += 1
+          end
+          false
+        end
+
+        @[AlwaysInline]
+        private def ascii_ident_byte?(b : UInt8) : Bool
+          (b >= 'a'.ord.to_u8 && b <= 'z'.ord.to_u8) ||
+            (b >= 'A'.ord.to_u8 && b <= 'Z'.ord.to_u8) ||
+            (b >= '0'.ord.to_u8 && b <= '9'.ord.to_u8) ||
+            b == '_'.ord.to_u8
+        end
+
         private def strip_sql_quotes(val : String) : String
           if val.size >= 2 && ((val.starts_with?('\'') && val.ends_with?('\'')) || (val.starts_with?('"') && val.ends_with?('"')))
             val[1..-2]
@@ -2347,6 +2728,7 @@ module Querious
 
       @raw_socket : TCPSocket
       @socket : IO
+      @read_buf = Bytes.new(8192)
 
       def self.connect(
         host : String,
@@ -2380,6 +2762,8 @@ module Querious
       )
         @raw_socket = raw_socket
         @raw_socket.tcp_nodelay = true
+        @raw_socket.sync = false
+        @raw_socket.buffer_size = 65_536
         @socket = raw_socket
         @server_params = {} of String => String
         @last_fields = [] of FieldDescription
@@ -2394,7 +2778,10 @@ module Querious
             @ssl_rejected = true
           elsif reply == 'S'.ord.to_u8
             ctx = ssl_context || OpenSSL::SSL::Context::Client.new
-            @socket = OpenSSL::SSL::Socket::Client.new(@raw_socket, ctx, sync_close: true)
+            ssl = OpenSSL::SSL::Socket::Client.new(@raw_socket, ctx, sync_close: true)
+            ssl.sync = false
+            ssl.buffer_size = 65_536
+            @socket = ssl
             @ssl_active = true
           else
             raise Error.new("Unexpected SSLRequest reply byte: #{reply.chr.inspect}")
@@ -2459,7 +2846,13 @@ module Querious
 
       # Executes a Simple Query (`'Q'`) and returns `{column_names, rows}`.
       def simple_query(sql : String) : {Array(String), Array(Array(String?))}
-        Wire.write_message(@socket, 'Q') { |buf| Wire.write_cstring(buf, sql) }
+        sql_bytes = sql.to_slice
+        hdr = uninitialized UInt8[5]
+        hdr[0] = 'Q'.ord.to_u8
+        IO::ByteFormat::BigEndian.encode((sql_bytes.size + 5).to_i32, hdr.to_slice[1, 4])
+        @socket.write(hdr.to_slice)
+        @socket.write(sql_bytes)
+        @socket.write_byte(0_u8)
         @socket.flush
         collect_until_ready
       end
@@ -2585,8 +2978,8 @@ module Querious
         captured_error : QueryError? = nil
 
         loop do
-          msg = Wire.read_typed_message(@socket) || raise IO::EOFError.new("Server closed connection")
-          msg_type, payload = msg
+          msg = Wire.read_typed_message_into(@socket, @read_buf) || raise IO::EOFError.new("Server closed connection")
+          msg_type, payload, @read_buf = msg
           case msg_type
           when 'T'
             @last_fields = Wire.parse_row_description(payload)
