@@ -1529,22 +1529,22 @@ module Querious
 
         def initialize(session : Session, @database_name : String, @owner : String)
           @tables = {
-            "pg_tables"      => PgTablesTable.new(session, @owner).as(TableProvider),
-            "pg_namespace"   => PgNamespaceTable.new(session).as(TableProvider),
-            "pg_class"       => PgClassTable.new(session).as(TableProvider),
-            "pg_attribute"   => PgAttributeTable.new(session).as(TableProvider),
-            "pg_type"        => PgTypeTable.new.as(TableProvider),
-            "pg_database"    => PgDatabaseTable.new(@database_name).as(TableProvider),
-            "pg_am"          => PgAmTable.new.as(TableProvider),
-            "pg_roles"       => PgRolesTable.new(@owner).as(TableProvider),
-            "pg_collation"   => PgCollationTable.new.as(TableProvider),
-            "pg_attrdef"     => EmptyCatalogTable.new("pg_catalog.pg_attrdef", Columnar::Schema.new([
+            "pg_tables"    => PgTablesTable.new(session, @owner).as(TableProvider),
+            "pg_namespace" => PgNamespaceTable.new(session).as(TableProvider),
+            "pg_class"     => PgClassTable.new(session).as(TableProvider),
+            "pg_attribute" => PgAttributeTable.new(session).as(TableProvider),
+            "pg_type"      => PgTypeTable.new.as(TableProvider),
+            "pg_database"  => PgDatabaseTable.new(@database_name).as(TableProvider),
+            "pg_am"        => PgAmTable.new.as(TableProvider),
+            "pg_roles"     => PgRolesTable.new(@owner).as(TableProvider),
+            "pg_collation" => PgCollationTable.new.as(TableProvider),
+            "pg_attrdef"   => EmptyCatalogTable.new("pg_catalog.pg_attrdef", Columnar::Schema.new([
               Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
               Columnar::Field.new("adrelid", Columnar::DataType.int32, nullable: false),
               Columnar::Field.new("adnum", Columnar::DataType.int16, nullable: false),
               Columnar::Field.new("adbin", Columnar::DataType.utf8_view, nullable: true),
             ])).as(TableProvider),
-            "pg_index"       => EmptyCatalogTable.new("pg_catalog.pg_index", Columnar::Schema.new([
+            "pg_index" => EmptyCatalogTable.new("pg_catalog.pg_index", Columnar::Schema.new([
               Columnar::Field.new("indexrelid", Columnar::DataType.int32, nullable: false),
               Columnar::Field.new("indrelid", Columnar::DataType.int32, nullable: false),
               Columnar::Field.new("indnatts", Columnar::DataType.int16, nullable: false),
@@ -1555,7 +1555,7 @@ module Querious
               Columnar::Field.new("indisreplident", Columnar::DataType.boolean, nullable: false),
               Columnar::Field.new("indoption", Columnar::DataType.utf8_view, nullable: true),
             ])).as(TableProvider),
-            "pg_constraint"  => EmptyCatalogTable.new("pg_catalog.pg_constraint", Columnar::Schema.new([
+            "pg_constraint" => EmptyCatalogTable.new("pg_catalog.pg_constraint", Columnar::Schema.new([
               Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
               Columnar::Field.new("conname", Columnar::DataType.utf8_view, nullable: false),
               Columnar::Field.new("connamespace", Columnar::DataType.int32, nullable: false),
@@ -1564,20 +1564,20 @@ module Querious
               Columnar::Field.new("confrelid", Columnar::DataType.int32, nullable: false),
               Columnar::Field.new("conindid", Columnar::DataType.int32, nullable: false),
             ])).as(TableProvider),
-            "pg_inherits"    => EmptyCatalogTable.new("pg_catalog.pg_inherits", Columnar::Schema.new([
+            "pg_inherits" => EmptyCatalogTable.new("pg_catalog.pg_inherits", Columnar::Schema.new([
               Columnar::Field.new("inhrelid", Columnar::DataType.int32, nullable: false),
               Columnar::Field.new("inhparent", Columnar::DataType.int32, nullable: false),
               Columnar::Field.new("inhseqno", Columnar::DataType.int32, nullable: false),
               Columnar::Field.new("inhdetachpending", Columnar::DataType.boolean, nullable: false),
             ])).as(TableProvider),
-            "pg_trigger"     => EmptyCatalogTable.new("pg_catalog.pg_trigger", Columnar::Schema.new([
+            "pg_trigger" => EmptyCatalogTable.new("pg_catalog.pg_trigger", Columnar::Schema.new([
               Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
               Columnar::Field.new("tgrelid", Columnar::DataType.int32, nullable: false),
               Columnar::Field.new("tgname", Columnar::DataType.utf8_view, nullable: false),
               Columnar::Field.new("tgisinternal", Columnar::DataType.boolean, nullable: false),
               Columnar::Field.new("tgenabled", Columnar::DataType.utf8_view, nullable: false),
             ])).as(TableProvider),
-            "pg_policy"      => EmptyCatalogTable.new("pg_catalog.pg_policy", Columnar::Schema.new([
+            "pg_policy" => EmptyCatalogTable.new("pg_catalog.pg_policy", Columnar::Schema.new([
               Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
               Columnar::Field.new("polname", Columnar::DataType.utf8_view, nullable: false),
               Columnar::Field.new("polrelid", Columnar::DataType.int32, nullable: false),
@@ -1587,7 +1587,7 @@ module Querious
               Columnar::Field.new("polqual", Columnar::DataType.utf8_view, nullable: true),
               Columnar::Field.new("polwithcheck", Columnar::DataType.utf8_view, nullable: true),
             ])).as(TableProvider),
-            "pg_rewrite"     => EmptyCatalogTable.new("pg_catalog.pg_rewrite", Columnar::Schema.new([
+            "pg_rewrite" => EmptyCatalogTable.new("pg_catalog.pg_rewrite", Columnar::Schema.new([
               Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
               Columnar::Field.new("rulename", Columnar::DataType.utf8_view, nullable: false),
               Columnar::Field.new("ev_class", Columnar::DataType.int32, nullable: false),

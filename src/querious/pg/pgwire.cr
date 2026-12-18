@@ -312,7 +312,7 @@ module Querious
         write_row_description(io, FieldDescription.from_schema(schema, result_formats))
       end
 
-      PG_EPOCH_UNIX_DAYS   =            10_957_i32
+      PG_EPOCH_UNIX_DAYS   =              10_957_i32
       PG_EPOCH_UNIX_MICROS = 946_684_800_000_000_i64
 
       @[AlwaysInline]

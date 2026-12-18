@@ -514,31 +514,31 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
   end
 
   it "executes verbatim PostgreSQL 16 psql \\dn, \\dt, and \\d <table> catalog queries" do
-      with_checked_pool do |pool|
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        tbl_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: false),
-        ])
-        tbl = register_empty_table(session, "spans", tbl_schema)
-        server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
-        server.start
+    with_checked_pool do |pool|
+      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      tbl_schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
+        Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: false),
+      ])
+      tbl = register_empty_table(session, "spans", tbl_schema)
+      server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server.start
 
+      begin
+        client = Querious::PG::WireClient.connect("127.0.0.1", server.port)
         begin
-          client = Querious::PG::WireClient.connect("127.0.0.1", server.port)
-          begin
-            # 1. psql \dn
-            _, dn_rows = client.simple_query(<<-SQL)
+          # 1. psql \dn
+          _, dn_rows = client.simple_query(<<-SQL)
               SELECT n.nspname AS "Name",
                 pg_catalog.pg_get_userbyid(n.nspowner) AS "Owner"
               FROM pg_catalog.pg_namespace n
               WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
               ORDER BY 1
             SQL
-            dn_rows.should eq([["public", "querious"]])
+          dn_rows.should eq([["public", "querious"]])
 
-            # 2. psql \dt
-            _, dt_rows = client.simple_query(<<-SQL)
+          # 2. psql \dt
+          _, dt_rows = client.simple_query(<<-SQL)
               SELECT n.nspname as "Schema",
                 c.relname as "Name",
                 CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' END as "Type",
@@ -553,10 +553,10 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
                 AND pg_catalog.pg_table_is_visible(c.oid)
               ORDER BY 1,2
             SQL
-            dt_rows.should eq([["public", "spans", "table", "querious"]])
+          dt_rows.should eq([["public", "spans", "table", "querious"]])
 
-            # 3. psql \d spans (OID lookup + table metadata + attributes + policy + statistic_ext + publication + inherits)
-            _, oid_rows = client.simple_query(<<-SQL)
+          # 3. psql \d spans (OID lookup + table metadata + attributes + policy + statistic_ext + publication + inherits)
+          _, oid_rows = client.simple_query(<<-SQL)
               SELECT c.oid, n.nspname, c.relname
               FROM pg_catalog.pg_class c
                    LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -564,21 +564,21 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
                 AND pg_catalog.pg_table_is_visible(c.oid)
               ORDER BY 2, 3
             SQL
-            oid_rows.size.should eq(1)
-            rel_oid = oid_rows[0][0].not_nil!
+          oid_rows.size.should eq(1)
+          rel_oid = oid_rows[0][0].not_nil!
 
-            _, meta_rows = client.simple_query(<<-SQL)
+          _, meta_rows = client.simple_query(<<-SQL)
               SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname
               FROM pg_catalog.pg_class c
                LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)
               LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)
               WHERE c.oid = '#{rel_oid}'
             SQL
-            meta_rows.size.should eq(1)
-            meta_rows[0][1].should eq("r")
-            meta_rows[0][14].should eq("heap")
+          meta_rows.size.should eq(1)
+          meta_rows[0][1].should eq("r")
+          meta_rows[0][14].should eq("heap")
 
-            _, attr_rows = client.simple_query(<<-SQL)
+          _, attr_rows = client.simple_query(<<-SQL)
               SELECT a.attname,
                 pg_catalog.format_type(a.atttypid, a.atttypmod),
                 (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)
@@ -593,32 +593,32 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
               WHERE a.attrelid = '#{rel_oid}' AND a.attnum > 0 AND NOT a.attisdropped
               ORDER BY a.attnum
             SQL
-            attr_rows.map { |r| {r[0], r[1]} }.should eq([{"id", "bigint"}, {"name", "text"}])
+          attr_rows.map { |r| {r[0], r[1]} }.should eq([{"id", "bigint"}, {"name", "text"}])
 
-            _, pol_rows = client.simple_query(<<-SQL)
+          _, pol_rows = client.simple_query(<<-SQL)
               SELECT pol.polname, pol.polpermissive,
                 CASE WHEN pol.polroles = '{0}' THEN NULL ELSE pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END,
                 pg_catalog.pg_get_expr(pol.polqual, pol.polrelid)
               FROM pg_catalog.pg_policy pol
               WHERE pol.polrelid = '#{rel_oid}' ORDER BY 1
             SQL
-            pol_rows.should be_empty
+          pol_rows.should be_empty
 
-            _, stx_rows = client.simple_query(<<-SQL)
+          _, stx_rows = client.simple_query(<<-SQL)
               SELECT oid, stxrelid::pg_catalog.regclass, stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname,
                 pg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns,
                 'd' = any(stxkind) AS ndist_enabled
               FROM pg_catalog.pg_statistic_ext
               WHERE stxrelid = '#{rel_oid}'
             SQL
-            stx_rows.should be_empty
-          ensure
-            client.close
-          end
+          stx_rows.should be_empty
         ensure
-          server.stop
-          tbl.release
+          client.close
         end
+      ensure
+        server.stop
+        tbl.release
       end
     end
+  end
 end
