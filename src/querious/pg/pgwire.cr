@@ -1427,7 +1427,12 @@ module Querious
             begin
               if meta = try_handle_meta_query(stmt_sql)
                 write_meta_result(meta, send_row_desc: true)
-              elsif (executor = @server.query_executor) && !PgCatalog.catalog_query?(stmt_sql)
+              elsif PgCatalog.catalog_query?(stmt_sql)
+                norm_sql = PgCatalog.normalize_pg_sql(stmt_sql)
+                plan = active_session.sql(norm_sql).build
+                rows_sent = stream_plan_to_socket(plan, send_row_desc: true)
+                Wire.write_command_complete(@socket, "SELECT #{rows_sent}")
+              elsif executor = @server.query_executor
                 rows_sent = stream_executor_to_socket(executor, stmt_sql)
                 Wire.write_command_complete(@socket, "SELECT #{rows_sent}")
               else
@@ -1486,7 +1491,8 @@ module Querious
               stmt_name, trimmed, raw_oids, described_oids, meta_result: meta
             )
           else
-            probe_plan = active_session.sql(probe_sql).build
+            eff_probe = PgCatalog.catalog_query?(probe_sql) ? PgCatalog.normalize_pg_sql(probe_sql) : probe_sql
+            probe_plan = active_session.sql(eff_probe).build
             @statements[stmt_name] = PreparedStatement.new(
               stmt_name, trimmed, raw_oids, described_oids, schema: probe_plan.schema
             )
@@ -1562,7 +1568,8 @@ module Querious
           end
 
           plan = begin
-            active_session.sql(bound_sql).build
+            eff_bound = PgCatalog.catalog_query?(bound_sql) ? PgCatalog.normalize_pg_sql(bound_sql) : bound_sql
+            active_session.sql(eff_bound).build
           rescue ex : TypeError
             # If unspecified (0) OIDs caused a numeric inference mismatch against a string
             # column (e.g. code = $1 with "123"), retry quoting unspecified params as strings.
