@@ -469,4 +469,102 @@ describe "Querious PostgreSQL Wire Protocol v3 Server & Client (Querious::PG)" d
       end
     end
   end
+
+  it "honors Extended Protocol Bind binary result format codes for scalar, timestamp, date, and null columns" do
+    with_checked_pool do |pool|
+      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+
+      schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("i64", Querious::Columnar::DataType.int64, nullable: false),
+        Querious::Columnar::Field.new("f64", Querious::Columnar::DataType.float64, nullable: false),
+        Querious::Columnar::Field.new("flag", Querious::Columnar::DataType.boolean, nullable: false),
+        Querious::Columnar::Field.new("sev", Querious::Columnar::DataType.uint8, nullable: false),
+        Querious::Columnar::Field.new("dt", Querious::Columnar::DataType.date32, nullable: false),
+        Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond), nullable: false),
+        Querious::Columnar::Field.new("txt", Querious::Columnar::DataType.utf8_view, nullable: true),
+      ])
+
+      ts_ns = Time.utc(2026, 1, 15, 12, 30, 45).to_unix_ns.to_i64
+      date_days = (Time.utc(2026, 1, 15).to_unix // 86_400_i64).to_i32
+
+      null_txt_builder = Querious::Columnar::Utf8ViewArrayBuilder.new(1, pool: pool)
+      null_txt_builder.append_null
+      cols = [
+        Querious::Columnar::Int64Array.from_values([42_i64], pool: pool),
+        Querious::Columnar::Float64Array.from_values([3.5_f64], pool: pool),
+        Querious::Columnar::BooleanArray.from_values([true], pool: pool),
+        Querious::Columnar::UInt8Array.from_values([17_u8], pool: pool),
+        Querious::Columnar::Int32Array.from_values([date_days], pool: pool, data_type: Querious::Columnar::DataType.date32),
+        Querious::Columnar::Int64Array.from_values([ts_ns], pool: pool, data_type: Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond)),
+        null_txt_builder.finish,
+      ] of Querious::Columnar::ColumnArray
+      batch = Querious::Columnar::RecordBatch.new(schema, cols)
+      table = Querious::MemoryTable.new(schema, [batch])
+      session.register_table("bin_events", table)
+
+      server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server.start
+      begin
+        client = Querious::PG::WireClient.connect("127.0.0.1", server.port)
+        begin
+          client.send_parse("bin_stmt", "SELECT i64, f64, flag, sev, dt, ts, txt FROM bin_events")
+          client.send_bind("bin_portal", "bin_stmt", [] of String?, result_formats: [1_i16])
+          client.send_describe('P', "bin_portal")
+          client.send_execute("bin_portal", 0)
+          client.send_sync
+          client.flush
+
+          client.read_message.not_nil![0].should eq('1') # ParseComplete
+          client.read_message.not_nil![0].should eq('2') # BindComplete
+
+          desc_type, desc_payload = client.read_message.not_nil!
+          desc_type.should eq('T')
+          desc_reader = IO::Memory.new(desc_payload, writable: false)
+          num_cols = desc_reader.read_bytes(Int16, IO::ByteFormat::BigEndian)
+          num_cols.should eq(7_i16)
+          fmt_codes = [] of Int16
+          num_cols.times do
+            Querious::PG::Wire.read_cstring(desc_reader)
+            desc_reader.skip(16)
+            fmt_codes << desc_reader.read_bytes(Int16, IO::ByteFormat::BigEndian)
+          end
+          fmt_codes.should eq([1_i16, 1_i16, 1_i16, 1_i16, 1_i16, 1_i16, 1_i16])
+
+          row_type, row_payload = client.read_message.not_nil!
+          row_type.should eq('D')
+          r = IO::Memory.new(row_payload, writable: false)
+          r.read_bytes(Int16, IO::ByteFormat::BigEndian).should eq(7_i16)
+
+          # i64 (8 bytes BE)
+          r.read_bytes(Int32, IO::ByteFormat::BigEndian).should eq(8)
+          r.read_bytes(Int64, IO::ByteFormat::BigEndian).should eq(42_i64)
+          # f64 (8 bytes BE IEEE-754)
+          r.read_bytes(Int32, IO::ByteFormat::BigEndian).should eq(8)
+          r.read_bytes(UInt64, IO::ByteFormat::BigEndian).unsafe_as(Float64).should eq(3.5_f64)
+          # bool (1 byte)
+          r.read_bytes(Int32, IO::ByteFormat::BigEndian).should eq(1)
+          r.read_byte.should eq(1_u8)
+          # uint8 -> OID_INT2 (2 bytes BE)
+          r.read_bytes(Int32, IO::ByteFormat::BigEndian).should eq(2)
+          r.read_bytes(Int16, IO::ByteFormat::BigEndian).should eq(17_i16)
+          # date32 (4 bytes BE days since 2000-01-01)
+          r.read_bytes(Int32, IO::ByteFormat::BigEndian).should eq(4)
+          r.read_bytes(Int32, IO::ByteFormat::BigEndian).should eq(date_days - Querious::PG::Wire::PG_EPOCH_UNIX_DAYS)
+          # timestamp (8 bytes BE micros since 2000-01-01)
+          r.read_bytes(Int32, IO::ByteFormat::BigEndian).should eq(8)
+          r.read_bytes(Int64, IO::ByteFormat::BigEndian).should eq((ts_ns // 1_000_i64) - Querious::PG::Wire::PG_EPOCH_UNIX_MICROS)
+          # NULL text (-1)
+          r.read_bytes(Int32, IO::ByteFormat::BigEndian).should eq(-1)
+
+          client.read_message.not_nil![0].should eq('C') # CommandComplete
+          client.read_message.not_nil![0].should eq('Z') # ReadyForQuery
+        ensure
+          client.close
+        end
+      ensure
+        server.stop
+        table.release
+      end
+    end
+  end
 end

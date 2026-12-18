@@ -113,10 +113,11 @@ module Querious
         @type_size = type_size || PG.oid_size(@type_oid)
       end
 
-      def self.from_schema(schema : Columnar::Schema) : Array(FieldDescription)
+      def self.from_schema(schema : Columnar::Schema, result_formats : Array(Int16)? = nil) : Array(FieldDescription)
         Array(FieldDescription).new(schema.size) do |idx|
           field = schema[idx]
           oid = PG.type_oid(field.data_type)
+          fmt = Wire.resolve_format_code(result_formats, idx)
           new(
             name: field.name,
             type_oid: oid,
@@ -124,7 +125,7 @@ module Querious
             table_oid: 0_i32,
             type_size: PG.oid_size(oid),
             type_modifier: -1_i32,
-            format_code: 0_i16
+            format_code: fmt
           )
         end
       end
@@ -260,8 +261,19 @@ module Querious
         end
       end
 
-      def write_row_description(io : IO, schema : Columnar::Schema) : Nil
-        write_row_description(io, FieldDescription.from_schema(schema))
+      def write_row_description(io : IO, schema : Columnar::Schema, result_formats : Array(Int16)? = nil) : Nil
+        write_row_description(io, FieldDescription.from_schema(schema, result_formats))
+      end
+
+      PG_EPOCH_UNIX_DAYS   =            10_957_i32
+      PG_EPOCH_UNIX_MICROS = 946_684_800_000_000_i64
+
+      @[AlwaysInline]
+      def resolve_format_code(result_formats : Array(Int16)?, col_idx : Int32) : Int16
+        return 0_i16 unless fmts = result_formats
+        return 0_i16 if fmts.empty?
+        return fmts[0] if fmts.size == 1
+        col_idx < fmts.size ? fmts[col_idx] : 0_i16
       end
 
       def write_data_row_strings(io : IO, values : Array(String?)) : Nil
@@ -280,21 +292,97 @@ module Querious
       end
 
       # Encodes a single physical row from a `RecordBatch` into a PostgreSQL
-      # text-format `DataRow` (`'D'`) reusing `row_buf` and `cell_buf`.
+      # text- or binary-format `DataRow` (`'D'`) reusing `row_buf` and `cell_buf`.
       def write_data_row_batch(
         io : IO,
         batch : Columnar::RecordBatch,
         phys_row : Int32,
         row_buf : IO::Memory,
         cell_buf : IO::Memory,
+        result_formats : Array(Int16)? = nil,
       ) : Nil
         row_buf.clear
         cols = batch.columns
         row_buf.write_bytes(cols.size.to_i16, IO::ByteFormat::BigEndian)
-        cols.each do |col|
-          write_column_cell(row_buf, cell_buf, col, phys_row)
+        cols.each_with_index do |col, col_idx|
+          if resolve_format_code(result_formats, col_idx) == 1_i16
+            write_column_cell_binary(row_buf, cell_buf, col, phys_row)
+          else
+            write_column_cell(row_buf, cell_buf, col, phys_row)
+          end
         end
         write_message(io, 'D', row_buf.to_slice)
+      end
+
+      private def write_column_cell_binary(
+        row_buf : IO::Memory,
+        cell_buf : IO::Memory,
+        col : Columnar::ColumnArray,
+        row : Int32,
+      ) : Nil
+        if col.null?(row)
+          row_buf.write_bytes(-1_i32, IO::ByteFormat::BigEndian)
+          return
+        end
+
+        case col
+        when Columnar::ConstantArray
+          write_column_cell_binary(row_buf, cell_buf, col.value, 0)
+        when Columnar::BooleanArray
+          row_buf.write_bytes(1_i32, IO::ByteFormat::BigEndian)
+          row_buf.write_byte(col.raw_value(row) ? 1_u8 : 0_u8)
+        when Columnar::Utf8ViewArray
+          bytes = col.raw_bytes(row)
+          row_buf.write_bytes(bytes.size.to_i32, IO::ByteFormat::BigEndian)
+          row_buf.write(bytes)
+        when Columnar::Int8Array
+          row_buf.write_bytes(2_i32, IO::ByteFormat::BigEndian)
+          row_buf.write_bytes(col.raw_value(row).to_i16, IO::ByteFormat::BigEndian)
+        when Columnar::Int16Array
+          row_buf.write_bytes(2_i32, IO::ByteFormat::BigEndian)
+          row_buf.write_bytes(col.raw_value(row), IO::ByteFormat::BigEndian)
+        when Columnar::UInt8Array
+          row_buf.write_bytes(2_i32, IO::ByteFormat::BigEndian)
+          row_buf.write_bytes(col.raw_value(row).to_i16, IO::ByteFormat::BigEndian)
+        when Columnar::Int32Array
+          row_buf.write_bytes(4_i32, IO::ByteFormat::BigEndian)
+          if col.data_type.kind.date32?
+            row_buf.write_bytes(col.raw_value(row) - PG_EPOCH_UNIX_DAYS, IO::ByteFormat::BigEndian)
+          else
+            row_buf.write_bytes(col.raw_value(row), IO::ByteFormat::BigEndian)
+          end
+        when Columnar::UInt16Array
+          row_buf.write_bytes(4_i32, IO::ByteFormat::BigEndian)
+          row_buf.write_bytes(col.raw_value(row).to_i32, IO::ByteFormat::BigEndian)
+        when Columnar::Int64Array
+          row_buf.write_bytes(8_i32, IO::ByteFormat::BigEndian)
+          if col.data_type.kind.timestamp?
+            raw = col.raw_value(row)
+            unix_us = case col.data_type.time_unit
+                      when Columnar::TimeUnit::Second      then raw * 1_000_000_i64
+                      when Columnar::TimeUnit::Millisecond then raw * 1_000_i64
+                      when Columnar::TimeUnit::Microsecond then raw
+                      else                                      raw // 1_000_i64
+                      end
+            row_buf.write_bytes(unix_us - PG_EPOCH_UNIX_MICROS, IO::ByteFormat::BigEndian)
+          else
+            row_buf.write_bytes(col.raw_value(row), IO::ByteFormat::BigEndian)
+          end
+        when Columnar::UInt32Array
+          row_buf.write_bytes(8_i32, IO::ByteFormat::BigEndian)
+          row_buf.write_bytes(col.raw_value(row).to_i64, IO::ByteFormat::BigEndian)
+        when Columnar::UInt64Array
+          row_buf.write_bytes(8_i32, IO::ByteFormat::BigEndian)
+          row_buf.write_bytes(col.raw_value(row).to_i64!, IO::ByteFormat::BigEndian)
+        when Columnar::Float32Array
+          row_buf.write_bytes(4_i32, IO::ByteFormat::BigEndian)
+          row_buf.write_bytes(col.raw_value(row).unsafe_as(UInt32), IO::ByteFormat::BigEndian)
+        when Columnar::Float64Array
+          row_buf.write_bytes(8_i32, IO::ByteFormat::BigEndian)
+          row_buf.write_bytes(col.raw_value(row).unsafe_as(UInt64), IO::ByteFormat::BigEndian)
+        else
+          write_column_cell(row_buf, cell_buf, col, row)
+        end
       end
 
       private def write_column_cell(
@@ -1049,6 +1137,7 @@ module Querious
         getter meta_result : MetaResult?
         getter plan : LogicalPlan?
         getter? empty_query : Bool
+        getter result_formats : Array(Int16)
 
         property stream : RecordBatchStream?
         property task_context : TaskContext?
@@ -1065,6 +1154,7 @@ module Querious
           @meta_result : MetaResult? = nil,
           @plan : LogicalPlan? = nil,
           @empty_query : Bool = false,
+          @result_formats : Array(Int16) = [] of Int16,
         )
         end
 
@@ -1442,9 +1532,11 @@ module Querious
             end
           end
 
-          # Read result column format codes (text format 0 is used for all results)
+          # Read result column format codes (0 = text, 1 = binary) and honor them during Describe/Execute
           num_res_fmts = reader.read_bytes(Int16, IO::ByteFormat::BigEndian).to_i32
-          num_res_fmts.times { reader.read_bytes(Int16, IO::ByteFormat::BigEndian) }
+          result_formats = Array(Int16).new(num_res_fmts) do
+            reader.read_bytes(Int16, IO::ByteFormat::BigEndian)
+          end
 
           # Release any previous portal bound under the same name
           if prev = @portals.delete(portal_name)
@@ -1452,7 +1544,7 @@ module Querious
           end
 
           if stmt.empty_query?
-            @portals[portal_name] = Portal.new(portal_name, stmt_name, "", empty_query: true)
+            @portals[portal_name] = Portal.new(portal_name, stmt_name, "", empty_query: true, result_formats: result_formats)
             Wire.write_bind_complete(@socket)
             return
           end
@@ -1464,7 +1556,7 @@ module Querious
                       end
 
           if meta = try_handle_meta_query(bound_sql, mutate: false)
-            @portals[portal_name] = Portal.new(portal_name, stmt_name, bound_sql, meta_result: meta)
+            @portals[portal_name] = Portal.new(portal_name, stmt_name, bound_sql, meta_result: meta, result_formats: result_formats)
             Wire.write_bind_complete(@socket)
             return
           end
@@ -1485,7 +1577,7 @@ module Querious
             end
           end
 
-          @portals[portal_name] = Portal.new(portal_name, stmt_name, bound_sql, plan: plan)
+          @portals[portal_name] = Portal.new(portal_name, stmt_name, bound_sql, plan: plan, result_formats: result_formats)
           Wire.write_bind_complete(@socket)
         rescue ex
           handle_extended_error(ex)
@@ -1521,12 +1613,23 @@ module Querious
               Wire.write_no_data(@socket)
             elsif meta = portal.meta_result
               if meta.returns_rows?
-                Wire.write_row_description(@socket, meta.fields)
+                formatted_fields = meta.fields.map_with_index do |f, idx|
+                  FieldDescription.new(
+                    name: f.name,
+                    type_oid: f.type_oid,
+                    attr_num: f.attr_num,
+                    table_oid: f.table_oid,
+                    type_size: f.type_size,
+                    type_modifier: f.type_modifier,
+                    format_code: Wire.resolve_format_code(portal.result_formats, idx),
+                  )
+                end
+                Wire.write_row_description(@socket, formatted_fields)
               else
                 Wire.write_no_data(@socket)
               end
             elsif schema = portal.schema
-              Wire.write_row_description(@socket, schema)
+              Wire.write_row_description(@socket, schema, portal.result_formats)
             else
               Wire.write_no_data(@socket)
             end
@@ -1603,7 +1706,7 @@ module Querious
               if batch = portal.current_batch
                 portal.current_batch = nil
                 begin
-                  rows_sent += emit_batch_rows(batch, portal.current_row_offset, Int32::MAX)
+                  rows_sent += emit_batch_rows(batch, portal.current_row_offset, Int32::MAX, portal.result_formats)
                 ensure
                   batch.release
                 end
@@ -1625,7 +1728,7 @@ module Querious
                   cancel.check!
                   portal.scanned_bytes += estimate_batch_bytes(batch)
                   enforce_pg_query_budgets!(portal.task_context, portal.scanned_bytes)
-                  rows_sent += emit_batch_rows(batch, 0, Int32::MAX)
+                  rows_sent += emit_batch_rows(batch, 0, Int32::MAX, portal.result_formats)
                 ensure
                   batch.release
                 end
@@ -1671,7 +1774,7 @@ module Querious
 
                 remaining = (max_rows - sent).to_i32
                 batch_rows = batch.row_count
-                emitted = emit_batch_rows(batch, portal.current_row_offset, remaining)
+                emitted = emit_batch_rows(batch, portal.current_row_offset, remaining, portal.result_formats)
                 sent += emitted
                 portal.current_row_offset += emitted
 
@@ -1876,6 +1979,7 @@ module Querious
           batch : Columnar::RecordBatch,
           start_offset : Int32,
           limit : Int32,
+          result_formats : Array(Int16)? = nil,
         ) : Int32
           emitted = 0
           if sel = batch.selection
@@ -1883,7 +1987,7 @@ module Querious
             total = sel.length
             idx = start_offset
             while idx < total && emitted < limit
-              Wire.write_data_row_batch(@socket, batch, sel_ptr[idx].to_i32, @row_buf, @cell_buf)
+              Wire.write_data_row_batch(@socket, batch, sel_ptr[idx].to_i32, @row_buf, @cell_buf, result_formats)
               idx += 1
               emitted += 1
             end
@@ -1891,7 +1995,7 @@ module Querious
             total = batch.physical_row_count
             r = start_offset
             while r < total && emitted < limit
-              Wire.write_data_row_batch(@socket, batch, r, @row_buf, @cell_buf)
+              Wire.write_data_row_batch(@socket, batch, r, @row_buf, @cell_buf, result_formats)
               r += 1
               emitted += 1
             end
