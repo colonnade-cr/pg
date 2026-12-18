@@ -189,9 +189,11 @@ module Querious
         params
       end
 
+      MAX_MESSAGE_BYTES = 64 * 1024 * 1024
+
       # Reads a typed message `[type: UInt8][len: Int32][payload]`.
       # Returns `nil` on clean EOF before the type byte.
-      def read_typed_message(io : IO) : {Char, Bytes}?
+      def read_typed_message(io : IO, max_message_bytes : Int32 = MAX_MESSAGE_BYTES) : {Char, Bytes}?
         hdr = uninitialized UInt8[5]
         filled = 0
         while filled < 5
@@ -201,8 +203,13 @@ module Querious
           filled += n
         end
         len = IO::ByteFormat::BigEndian.decode(Int32, hdr.to_slice[1, 4])
-        raise Error.new("Invalid PostgreSQL message length: #{len}") if len < 4
+        if len < 4 || len > max_message_bytes
+          raise Error.new("Invalid PostgreSQL message length: #{len}")
+        end
         body_len = len - 4
+        if io.is_a?(IO::Memory) && body_len > io.bytesize - io.pos
+          raise IO::EOFError.new("PostgreSQL message length #{body_len} exceeds remaining buffer (#{io.bytesize - io.pos})")
+        end
         payload = body_len > 0 ? Bytes.new(body_len) : Bytes.empty
         io.read_fully(payload) if body_len > 0
         {hdr[0].chr, payload}
@@ -210,7 +217,7 @@ module Querious
 
       # Reads a typed message reusing `scratch` to avoid per-message `Bytes` allocations.
       # Returns `{type_char, payload_slice, scratch_buf}` or `nil` on clean EOF.
-      def read_typed_message_into(io : IO, scratch : Bytes) : {Char, Bytes, Bytes}?
+      def read_typed_message_into(io : IO, scratch : Bytes, max_message_bytes : Int32 = MAX_MESSAGE_BYTES) : {Char, Bytes, Bytes}?
         hdr = uninitialized UInt8[5]
         filled = 0
         while filled < 5
@@ -220,14 +227,20 @@ module Querious
           filled += n
         end
         len = IO::ByteFormat::BigEndian.decode(Int32, hdr.to_slice[1, 4])
-        raise Error.new("Invalid PostgreSQL message length: #{len}") if len < 4
+        if len < 4 || len > max_message_bytes
+          raise Error.new("Invalid PostgreSQL message length: #{len}")
+        end
         body_len = len - 4
         if body_len == 0
           return {hdr[0].chr, Bytes.empty, scratch}
         end
+        if io.is_a?(IO::Memory) && body_len > io.bytesize - io.pos
+          raise IO::EOFError.new("PostgreSQL message length #{body_len} exceeds remaining buffer (#{io.bytesize - io.pos})")
+        end
         buf = scratch
         if body_len > buf.size
-          new_cap = Math.max(body_len, buf.size * 2)
+          doubled = Math.min(buf.size.to_i64 * 2_i64, max_message_bytes.to_i64).to_i32
+          new_cap = Math.max(body_len, doubled)
           buf = Bytes.new(new_cap)
         end
         payload = buf[0, body_len]
@@ -859,6 +872,9 @@ module Querious
       def parse_row_description(payload : Bytes) : Array(FieldDescription)
         reader = IO::Memory.new(payload, writable: false)
         count = reader.read_bytes(Int16, IO::ByteFormat::BigEndian).to_i32
+        if count < 0 || count * 19 > payload.size - reader.pos
+          raise Error.new("Invalid PostgreSQL RowDescription field count: #{count}")
+        end
         Array(FieldDescription).new(count) do
           name = read_cstring(reader)
           table_oid = reader.read_bytes(Int32, IO::ByteFormat::BigEndian)
@@ -877,6 +893,9 @@ module Querious
         raise IO::EOFError.new("Truncated DataRow header") if total < 2
         count = IO::ByteFormat::BigEndian.decode(Int16, Slice.new(ptr, 2)).to_i32
         pos = 2
+        if count < 0 || count * 4 > total - pos
+          raise Error.new("Invalid PostgreSQL DataRow field count: #{count}")
+        end
         Array(String?).new(count) do
           raise IO::EOFError.new("Truncated DataRow field length") if pos + 4 > total
           len = IO::ByteFormat::BigEndian.decode(Int32, Slice.new(ptr + pos, 4))
@@ -886,7 +905,7 @@ module Querious
           elsif len == 0
             ""
           else
-            raise IO::EOFError.new("Truncated DataRow field payload") if pos + len > total
+            raise IO::EOFError.new("Truncated DataRow field payload") if len.to_i64 > (total - pos).to_i64
             val = if len == 1
                     b = ptr[pos]
                     if b == 't'.ord.to_u8
@@ -908,6 +927,9 @@ module Querious
       def parse_parameter_description(payload : Bytes) : Array(Int32)
         reader = IO::Memory.new(payload, writable: false)
         count = reader.read_bytes(Int16, IO::ByteFormat::BigEndian).to_i32
+        if count < 0 || count * 4 > payload.size - reader.pos
+          raise Error.new("Invalid PostgreSQL ParameterDescription count: #{count}")
+        end
         Array(Int32).new(count) do
           reader.read_bytes(Int32, IO::ByteFormat::BigEndian)
         end
@@ -1784,6 +1806,9 @@ module Querious
           stmt_name = Wire.read_cstring(reader)
           raw_query = Wire.read_cstring(reader)
           num_params = reader.read_bytes(Int16, IO::ByteFormat::BigEndian).to_i32
+          if num_params < 0 || num_params * 4 > payload.size - reader.pos
+            raise Error.new("Invalid Parse parameter count: #{num_params}")
+          end
           client_oids = Array(Int32).new(num_params) do
             reader.read_bytes(Int32, IO::ByteFormat::BigEndian)
           end
@@ -1841,16 +1866,25 @@ module Querious
                  raise Error.new("Prepared statement #{stmt_name.inspect} does not exist")
 
           num_fmt_codes = reader.read_bytes(Int16, IO::ByteFormat::BigEndian).to_i32
+          if num_fmt_codes < 0 || num_fmt_codes * 2 > payload.size - reader.pos
+            raise Error.new("Invalid Bind parameter format count: #{num_fmt_codes}")
+          end
           param_formats = Array(Int16).new(num_fmt_codes) do
             reader.read_bytes(Int16, IO::ByteFormat::BigEndian)
           end
 
           num_param_vals = reader.read_bytes(Int16, IO::ByteFormat::BigEndian).to_i32
+          if num_param_vals < 0 || num_param_vals * 4 > payload.size - reader.pos
+            raise Error.new("Invalid Bind parameter value count: #{num_param_vals}")
+          end
           param_values = Array(String?).new(num_param_vals) do |idx|
             val_len = reader.read_bytes(Int32, IO::ByteFormat::BigEndian)
             if val_len < 0
               nil
             else
+              if val_len > payload.size - reader.pos
+                raise IO::EOFError.new("Bind parameter length #{val_len} exceeds remaining payload (#{payload.size - reader.pos})")
+              end
               raw = Bytes.new(val_len)
               reader.read_fully(raw) if val_len > 0
               fmt = if param_formats.empty?
@@ -1869,6 +1903,9 @@ module Querious
 
           # Read result column format codes (0 = text, 1 = binary) and honor them during Describe/Execute
           num_res_fmts = reader.read_bytes(Int16, IO::ByteFormat::BigEndian).to_i32
+          if num_res_fmts < 0 || num_res_fmts * 2 > payload.size - reader.pos
+            raise Error.new("Invalid Bind result format count: #{num_res_fmts}")
+          end
           result_formats = Array(Int16).new(num_res_fmts) do
             reader.read_bytes(Int16, IO::ByteFormat::BigEndian)
           end
