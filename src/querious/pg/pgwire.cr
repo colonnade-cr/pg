@@ -2,6 +2,7 @@ require "openssl"
 require "socket"
 require "random/secure"
 require "set"
+require "sync"
 require "querious-engine"
 require "querious-metrics"
 
@@ -31,8 +32,8 @@ module Querious
     AUTH_OK                 = 0_i32
     AUTH_CLEARTEXT_PASSWORD = 3_i32
 
-    # Maps a Querious `Columnar::DataType` to its PostgreSQL wire type OID.
-    def self.type_oid(data_type : Columnar::DataType) : Int32
+    # Maps a Querious `Arrow::DataType` to its PostgreSQL wire type OID.
+    def self.type_oid(data_type : Arrow::DataType) : Int32
       case data_type.kind
       when .boolean?
         OID_BOOL
@@ -75,8 +76,8 @@ module Querious
       end
     end
 
-    # Maps a Querious `Columnar::DataType` to its PostgreSQL `typlen`.
-    def self.type_size(data_type : Columnar::DataType) : Int16
+    # Maps a Querious `Arrow::DataType` to its PostgreSQL `typlen`.
+    def self.type_size(data_type : Arrow::DataType) : Int16
       oid_size(type_oid(data_type))
     end
 
@@ -113,7 +114,7 @@ module Querious
         @type_size = type_size || PG.oid_size(@type_oid)
       end
 
-      def self.from_schema(schema : Columnar::Schema, result_formats : Array(Int16)? = nil) : Array(FieldDescription)
+      def self.from_schema(schema : Arrow::Schema, result_formats : Array(Int16)? = nil) : Array(FieldDescription)
         Array(FieldDescription).new(schema.size) do |idx|
           field = schema[idx]
           oid = PG.type_oid(field.data_type)
@@ -308,7 +309,7 @@ module Querious
         end
       end
 
-      def write_row_description(io : IO, schema : Columnar::Schema, result_formats : Array(Int16)? = nil) : Nil
+      def write_row_description(io : IO, schema : Arrow::Schema, result_formats : Array(Int16)? = nil) : Nil
         write_row_description(io, FieldDescription.from_schema(schema, result_formats))
       end
 
@@ -358,24 +359,24 @@ module Querious
       end
 
       private struct ColEncoder
-        getter col : Columnar::ColumnArray
+        getter col : Arrow::ColumnArray
         getter kind : CellEncKind
         getter? is_const : Bool
         getter? has_nulls : Bool
 
-        def initialize(@col : Columnar::ColumnArray, @kind : CellEncKind, @is_const : Bool, @has_nulls : Bool)
+        def initialize(@col : Arrow::ColumnArray, @kind : CellEncKind, @is_const : Bool, @has_nulls : Bool)
         end
       end
 
       private def build_col_encoders(
-        cols : Array(Columnar::ColumnArray),
+        cols : Array(Arrow::ColumnArray),
         result_formats : Array(Int16)?,
       ) : Array(ColEncoder)
         Array(ColEncoder).new(cols.size) do |col_idx|
           raw_col = cols[col_idx]
           is_const = false
           eff_col = raw_col
-          while eff_col.is_a?(Columnar::ConstantArray)
+          while eff_col.is_a?(Arrow::ConstantArray)
             is_const = true
             eff_col = eff_col.value
           end
@@ -385,20 +386,20 @@ module Querious
                    CellEncKind::BinaryGeneric
                  else
                    case eff_col
-                   when Columnar::BooleanArray  then CellEncKind::BoolText
-                   when Columnar::Utf8ViewArray then CellEncKind::Utf8Text
-                   when Columnar::Int64Array
+                   when Arrow::BooleanArray  then CellEncKind::BoolText
+                   when Arrow::Utf8ViewArray then CellEncKind::Utf8Text
+                   when Arrow::Int64Array
                      eff_col.data_type.kind.timestamp? ? CellEncKind::TimestampText : CellEncKind::Int64Text
-                   when Columnar::Int32Array
+                   when Arrow::Int32Array
                      eff_col.data_type.kind.date32? ? CellEncKind::Date32Text : CellEncKind::Int32Text
-                   when Columnar::Int16Array   then CellEncKind::Int16Text
-                   when Columnar::Int8Array    then CellEncKind::Int8Text
-                   when Columnar::UInt64Array  then CellEncKind::Uint64Text
-                   when Columnar::UInt32Array  then CellEncKind::Uint32Text
-                   when Columnar::UInt16Array  then CellEncKind::Uint16Text
-                   when Columnar::UInt8Array   then CellEncKind::Uint8Text
-                   when Columnar::Float64Array then CellEncKind::Float64Text
-                   when Columnar::Float32Array then CellEncKind::Float32Text
+                   when Arrow::Int16Array   then CellEncKind::Int16Text
+                   when Arrow::Int8Array    then CellEncKind::Int8Text
+                   when Arrow::UInt64Array  then CellEncKind::Uint64Text
+                   when Arrow::UInt32Array  then CellEncKind::Uint32Text
+                   when Arrow::UInt16Array  then CellEncKind::Uint16Text
+                   when Arrow::UInt8Array   then CellEncKind::Uint8Text
+                   when Arrow::Float64Array then CellEncKind::Float64Text
+                   when Arrow::Float32Array then CellEncKind::Float32Text
                    else
                      raise UnsupportedError.new("PG wire text encoding does not support #{eff_col.class}")
                    end
@@ -495,47 +496,47 @@ module Querious
 
           case enc.kind
           when .bool_text?
-            b = col.unsafe_as(Columnar::BooleanArray).raw_value(row)
+            b = col.unsafe_as(Arrow::BooleanArray).raw_value(row)
             out_buf.write((b ? BOOL_TRUE_BYTES : BOOL_FALSE_BYTES).to_slice)
           when .utf8_text?
-            bytes = col.unsafe_as(Columnar::Utf8ViewArray).raw_bytes(row)
+            bytes = col.unsafe_as(Arrow::Utf8ViewArray).raw_bytes(row)
             write_be32(out_buf, bytes.size.to_i32)
             out_buf.write(bytes) unless bytes.empty?
           when .int64_text?
-            write_i64_text_cell(out_buf, col.unsafe_as(Columnar::Int64Array).values_ptr[row])
+            write_i64_text_cell(out_buf, col.unsafe_as(Arrow::Int64Array).values_ptr[row])
           when .int32_text?
-            write_i64_text_cell(out_buf, col.unsafe_as(Columnar::Int32Array).values_ptr[row].to_i64)
+            write_i64_text_cell(out_buf, col.unsafe_as(Arrow::Int32Array).values_ptr[row].to_i64)
           when .int16_text?
-            write_i64_text_cell(out_buf, col.unsafe_as(Columnar::Int16Array).values_ptr[row].to_i64)
+            write_i64_text_cell(out_buf, col.unsafe_as(Arrow::Int16Array).values_ptr[row].to_i64)
           when .int8_text?
-            write_i64_text_cell(out_buf, col.unsafe_as(Columnar::Int8Array).values_ptr[row].to_i64)
+            write_i64_text_cell(out_buf, col.unsafe_as(Arrow::Int8Array).values_ptr[row].to_i64)
           when .uint64_text?
-            write_u64_text_cell(out_buf, col.unsafe_as(Columnar::UInt64Array).values_ptr[row])
+            write_u64_text_cell(out_buf, col.unsafe_as(Arrow::UInt64Array).values_ptr[row])
           when .uint32_text?
-            write_u64_text_cell(out_buf, col.unsafe_as(Columnar::UInt32Array).values_ptr[row].to_u64)
+            write_u64_text_cell(out_buf, col.unsafe_as(Arrow::UInt32Array).values_ptr[row].to_u64)
           when .uint16_text?
-            write_u64_text_cell(out_buf, col.unsafe_as(Columnar::UInt16Array).values_ptr[row].to_u64)
+            write_u64_text_cell(out_buf, col.unsafe_as(Arrow::UInt16Array).values_ptr[row].to_u64)
           when .uint8_text?
-            write_u64_text_cell(out_buf, col.unsafe_as(Columnar::UInt8Array).values_ptr[row].to_u64)
+            write_u64_text_cell(out_buf, col.unsafe_as(Arrow::UInt8Array).values_ptr[row].to_u64)
           when .float64_text?
             len_pos = out_buf.pos
             out_buf.write(ZERO_LEN_BYTES.to_slice)
             cell_start = out_buf.pos
-            format_float(col.unsafe_as(Columnar::Float64Array).values_ptr[row], out_buf)
+            format_float(col.unsafe_as(Arrow::Float64Array).values_ptr[row], out_buf)
             cell_len = (out_buf.pos - cell_start).to_i32
             IO::ByteFormat::BigEndian.encode(cell_len, Slice.new(out_buf.buffer + len_pos, 4))
           when .float32_text?
             len_pos = out_buf.pos
             out_buf.write(ZERO_LEN_BYTES.to_slice)
             cell_start = out_buf.pos
-            format_float(col.unsafe_as(Columnar::Float32Array).values_ptr[row], out_buf)
+            format_float(col.unsafe_as(Arrow::Float32Array).values_ptr[row], out_buf)
             cell_len = (out_buf.pos - cell_start).to_i32
             IO::ByteFormat::BigEndian.encode(cell_len, Slice.new(out_buf.buffer + len_pos, 4))
           when .date32_text?
             len_pos = out_buf.pos
             out_buf.write(ZERO_LEN_BYTES.to_slice)
             cell_start = out_buf.pos
-            days = col.unsafe_as(Columnar::Int32Array).values_ptr[row].to_i64
+            days = col.unsafe_as(Arrow::Int32Array).values_ptr[row].to_i64
             Time.unix(days * 86_400_i64).to_s(out_buf, "%Y-%m-%d")
             cell_len = (out_buf.pos - cell_start).to_i32
             IO::ByteFormat::BigEndian.encode(cell_len, Slice.new(out_buf.buffer + len_pos, 4))
@@ -543,7 +544,7 @@ module Querious
             len_pos = out_buf.pos
             out_buf.write(ZERO_LEN_BYTES.to_slice)
             cell_start = out_buf.pos
-            arr = col.unsafe_as(Columnar::Int64Array)
+            arr = col.unsafe_as(Arrow::Int64Array)
             format_timestamp(arr.values_ptr[row], arr.data_type.time_unit, out_buf)
             cell_len = (out_buf.pos - cell_start).to_i32
             IO::ByteFormat::BigEndian.encode(cell_len, Slice.new(out_buf.buffer + len_pos, 4))
@@ -560,7 +561,7 @@ module Querious
       # into `io` in large 60 KiB chunks via `out_buf`.
       def write_batch_data_rows(
         io : IO,
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         start_offset : Int32,
         limit : Int32,
         out_buf : IO::Memory,
@@ -609,7 +610,7 @@ module Querious
       # text- or binary-format `DataRow` (`'D'`) reusing `row_buf` and `cell_buf`.
       def write_data_row_batch(
         io : IO,
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         phys_row : Int32,
         row_buf : IO::Memory,
         cell_buf : IO::Memory,
@@ -631,7 +632,7 @@ module Querious
       private def write_column_cell_binary(
         row_buf : IO::Memory,
         cell_buf : IO::Memory,
-        col : Columnar::ColumnArray,
+        col : Arrow::ColumnArray,
         row : Int32,
       ) : Nil
         if col.null?(row)
@@ -640,58 +641,58 @@ module Querious
         end
 
         case col
-        when Columnar::ConstantArray
+        when Arrow::ConstantArray
           write_column_cell_binary(row_buf, cell_buf, col.value, 0)
-        when Columnar::BooleanArray
+        when Arrow::BooleanArray
           row_buf.write_bytes(1_i32, IO::ByteFormat::BigEndian)
           row_buf.write_byte(col.raw_value(row) ? 1_u8 : 0_u8)
-        when Columnar::Utf8ViewArray
+        when Arrow::Utf8ViewArray
           bytes = col.raw_bytes(row)
           row_buf.write_bytes(bytes.size.to_i32, IO::ByteFormat::BigEndian)
           row_buf.write(bytes)
-        when Columnar::Int8Array
+        when Arrow::Int8Array
           row_buf.write_bytes(2_i32, IO::ByteFormat::BigEndian)
           row_buf.write_bytes(col.raw_value(row).to_i16, IO::ByteFormat::BigEndian)
-        when Columnar::Int16Array
+        when Arrow::Int16Array
           row_buf.write_bytes(2_i32, IO::ByteFormat::BigEndian)
           row_buf.write_bytes(col.raw_value(row), IO::ByteFormat::BigEndian)
-        when Columnar::UInt8Array
+        when Arrow::UInt8Array
           row_buf.write_bytes(2_i32, IO::ByteFormat::BigEndian)
           row_buf.write_bytes(col.raw_value(row).to_i16, IO::ByteFormat::BigEndian)
-        when Columnar::Int32Array
+        when Arrow::Int32Array
           row_buf.write_bytes(4_i32, IO::ByteFormat::BigEndian)
           if col.data_type.kind.date32?
             row_buf.write_bytes(col.raw_value(row) - PG_EPOCH_UNIX_DAYS, IO::ByteFormat::BigEndian)
           else
             row_buf.write_bytes(col.raw_value(row), IO::ByteFormat::BigEndian)
           end
-        when Columnar::UInt16Array
+        when Arrow::UInt16Array
           row_buf.write_bytes(4_i32, IO::ByteFormat::BigEndian)
           row_buf.write_bytes(col.raw_value(row).to_i32, IO::ByteFormat::BigEndian)
-        when Columnar::Int64Array
+        when Arrow::Int64Array
           row_buf.write_bytes(8_i32, IO::ByteFormat::BigEndian)
           if col.data_type.kind.timestamp?
             raw = col.raw_value(row)
             unix_us = case col.data_type.time_unit
-                      when Columnar::TimeUnit::Second      then raw * 1_000_000_i64
-                      when Columnar::TimeUnit::Millisecond then raw * 1_000_i64
-                      when Columnar::TimeUnit::Microsecond then raw
-                      else                                      raw // 1_000_i64
+                      when Arrow::TimeUnit::Second      then raw * 1_000_000_i64
+                      when Arrow::TimeUnit::Millisecond then raw * 1_000_i64
+                      when Arrow::TimeUnit::Microsecond then raw
+                      else                                   raw // 1_000_i64
                       end
             row_buf.write_bytes(unix_us - PG_EPOCH_UNIX_MICROS, IO::ByteFormat::BigEndian)
           else
             row_buf.write_bytes(col.raw_value(row), IO::ByteFormat::BigEndian)
           end
-        when Columnar::UInt32Array
+        when Arrow::UInt32Array
           row_buf.write_bytes(8_i32, IO::ByteFormat::BigEndian)
           row_buf.write_bytes(col.raw_value(row).to_i64, IO::ByteFormat::BigEndian)
-        when Columnar::UInt64Array
+        when Arrow::UInt64Array
           row_buf.write_bytes(8_i32, IO::ByteFormat::BigEndian)
           row_buf.write_bytes(col.raw_value(row).to_i64!, IO::ByteFormat::BigEndian)
-        when Columnar::Float32Array
+        when Arrow::Float32Array
           row_buf.write_bytes(4_i32, IO::ByteFormat::BigEndian)
           row_buf.write_bytes(col.raw_value(row).unsafe_as(UInt32), IO::ByteFormat::BigEndian)
-        when Columnar::Float64Array
+        when Arrow::Float64Array
           row_buf.write_bytes(8_i32, IO::ByteFormat::BigEndian)
           row_buf.write_bytes(col.raw_value(row).unsafe_as(UInt64), IO::ByteFormat::BigEndian)
         else
@@ -702,7 +703,7 @@ module Querious
       private def write_column_cell(
         row_buf : IO::Memory,
         cell_buf : IO::Memory,
-        col : Columnar::ColumnArray,
+        col : Arrow::ColumnArray,
         row : Int32,
       ) : Nil
         if col.null?(row)
@@ -711,24 +712,24 @@ module Querious
         end
 
         case col
-        when Columnar::ConstantArray
+        when Arrow::ConstantArray
           write_column_cell(row_buf, cell_buf, col.value, 0)
-        when Columnar::BooleanArray
+        when Arrow::BooleanArray
           row_buf.write_bytes(1_i32, IO::ByteFormat::BigEndian)
           row_buf.write_byte((col.raw_value(row) ? 't' : 'f').ord.to_u8)
-        when Columnar::Utf8ViewArray
+        when Arrow::Utf8ViewArray
           bytes = col.raw_bytes(row)
           row_buf.write_bytes(bytes.size.to_i32, IO::ByteFormat::BigEndian)
           row_buf.write(bytes)
-        when Columnar::Int8Array
+        when Arrow::Int8Array
           cell_buf.clear
           cell_buf << col.raw_value(row)
           emit_cell_buf(row_buf, cell_buf)
-        when Columnar::Int16Array
+        when Arrow::Int16Array
           cell_buf.clear
           cell_buf << col.raw_value(row)
           emit_cell_buf(row_buf, cell_buf)
-        when Columnar::Int32Array
+        when Arrow::Int32Array
           cell_buf.clear
           if col.data_type.kind.date32?
             days = col.raw_value(row).to_i64
@@ -737,7 +738,7 @@ module Querious
             cell_buf << col.raw_value(row)
           end
           emit_cell_buf(row_buf, cell_buf)
-        when Columnar::Int64Array
+        when Arrow::Int64Array
           cell_buf.clear
           if col.data_type.kind.timestamp?
             format_timestamp(col.raw_value(row), col.data_type.time_unit, cell_buf)
@@ -745,27 +746,27 @@ module Querious
             cell_buf << col.raw_value(row)
           end
           emit_cell_buf(row_buf, cell_buf)
-        when Columnar::UInt8Array
+        when Arrow::UInt8Array
           cell_buf.clear
           cell_buf << col.raw_value(row)
           emit_cell_buf(row_buf, cell_buf)
-        when Columnar::UInt16Array
+        when Arrow::UInt16Array
           cell_buf.clear
           cell_buf << col.raw_value(row)
           emit_cell_buf(row_buf, cell_buf)
-        when Columnar::UInt32Array
+        when Arrow::UInt32Array
           cell_buf.clear
           cell_buf << col.raw_value(row)
           emit_cell_buf(row_buf, cell_buf)
-        when Columnar::UInt64Array
+        when Arrow::UInt64Array
           cell_buf.clear
           cell_buf << col.raw_value(row)
           emit_cell_buf(row_buf, cell_buf)
-        when Columnar::Float32Array
+        when Arrow::Float32Array
           cell_buf.clear
           format_float(col.raw_value(row), cell_buf)
           emit_cell_buf(row_buf, cell_buf)
-        when Columnar::Float64Array
+        when Arrow::Float64Array
           cell_buf.clear
           format_float(col.raw_value(row), cell_buf)
           emit_cell_buf(row_buf, cell_buf)
@@ -791,15 +792,15 @@ module Querious
         end
       end
 
-      private def format_timestamp(raw : Int64, unit : Columnar::TimeUnit?, io : IO) : Nil
+      private def format_timestamp(raw : Int64, unit : Arrow::TimeUnit?, io : IO) : Nil
         t = case unit
-            when Columnar::TimeUnit::Second
+            when Arrow::TimeUnit::Second
               Time.unix(raw)
-            when Columnar::TimeUnit::Millisecond
+            when Arrow::TimeUnit::Millisecond
               secs = raw // 1_000_i64
               rem_ms = raw % 1_000_i64
               Time.unix(secs) + Time::Span.new(nanoseconds: (rem_ms * 1_000_000_i64).to_i32)
-            when Columnar::TimeUnit::Microsecond
+            when Arrow::TimeUnit::Microsecond
               secs = raw // 1_000_000_i64
               rem_us = raw % 1_000_000_i64
               Time.unix(secs) + Time::Span.new(nanoseconds: (rem_us * 1_000_i64).to_i32)
@@ -1304,7 +1305,8 @@ module Querious
       @running = Atomic(Bool).new(false)
       @next_pid = Atomic(Int32).new(1000)
       @exec_ctx : Fiber::ExecutionContext
-      @state_mutex = Mutex.new
+      @state_mutex = Sync::Mutex.new
+      @ssl_context : Atomic(OpenSSL::SSL::Context::Server?)
       @active_sockets = Set(TCPSocket).new
       @active_cancels = {} of {Int32, Int32} => CancellationToken
 
@@ -1316,7 +1318,7 @@ module Querious
         @password_validator : Proc(String, String, Bool)? = nil,
         @exec_ctx : Fiber::ExecutionContext = Fiber::ExecutionContext.default,
         @server_version : String = "16.0 (Querious #{Querious::VERSION})",
-        @ssl_context : OpenSSL::SSL::Context::Server? = nil,
+        ssl_context : OpenSSL::SSL::Context::Server? = nil,
         @require_ssl : Bool = false,
         @auth_provider : Security::AuthProvider? = nil,
         @quota_enforcer : Security::QuotaEnforcer? = nil,
@@ -1325,19 +1327,21 @@ module Querious
         @session_provider : SessionProvider? = nil,
         @query_executor : QueryExecutor? = nil,
       )
+        @ssl_context = Atomic(OpenSSL::SSL::Context::Server?).new(ssl_context)
         @server = TCPServer.new(@host, port)
         @port = @server.local_address.port
         PgCatalog.register(@session)
       end
 
       def ssl_context : OpenSSL::SSL::Context::Server?
-        @state_mutex.synchronize { @ssl_context }
+        @ssl_context.get
       end
 
       # Hot-swaps the active TLS server context for all newly negotiated SSL
       # PostgreSQL connections without restarting the listener.
       def ssl_context=(ctx : OpenSSL::SSL::Context::Server?) : OpenSSL::SSL::Context::Server?
-        @state_mutex.synchronize { @ssl_context = ctx }
+        @ssl_context.set(ctx)
+        ctx
       end
 
       def running? : Bool
@@ -1453,7 +1457,7 @@ module Querious
         getter raw_param_oids : Array(Int32)
         getter described_param_oids : Array(Int32)
         getter meta_result : MetaResult?
-        getter schema : Columnar::Schema?
+        getter schema : Arrow::Schema?
         getter? empty_query : Bool
 
         def initialize(
@@ -1462,7 +1466,7 @@ module Querious
           @raw_param_oids : Array(Int32),
           @described_param_oids : Array(Int32),
           @meta_result : MetaResult? = nil,
-          @schema : Columnar::Schema? = nil,
+          @schema : Arrow::Schema? = nil,
           @empty_query : Bool = false,
         )
         end
@@ -1482,7 +1486,7 @@ module Querious
         property stream : RecordBatchStream?
         property task_context : TaskContext?
         property scanned_bytes : Int64 = 0_i64
-        property current_batch : Columnar::RecordBatch?
+        property current_batch : Arrow::RecordBatch?
         property current_row_offset : Int32 = 0
         property meta_row_offset : Int32 = 0
         property exhausted : Bool = false
@@ -1498,7 +1502,7 @@ module Querious
         )
         end
 
-        def schema : Columnar::Schema?
+        def schema : Arrow::Schema?
           @plan.try(&.schema)
         end
 
@@ -2176,11 +2180,11 @@ module Querious
           end
         end
 
-        private def next_batch_from_stream(stream : RecordBatchStream) : Columnar::RecordBatch?
+        private def next_batch_from_stream(stream : RecordBatchStream) : Arrow::RecordBatch?
           loop do
             msg = stream.next_message
             case msg
-            when Columnar::RecordBatch
+            when Arrow::RecordBatch
               return msg
             when EndOfStream
               return nil
@@ -2239,7 +2243,7 @@ module Querious
           {phys.execute(0, ctx), ctx}
         end
 
-        private def estimate_batch_bytes(batch : Columnar::RecordBatch) : Int64
+        private def estimate_batch_bytes(batch : Arrow::RecordBatch) : Int64
           batch.row_count.to_i64 * Math.max(batch.schema.size, 1).to_i64 * 8_i64
         end
 
@@ -2259,7 +2263,7 @@ module Querious
           rows_sent = 0_i64
           scanned_bytes = 0_i64
           stream : RecordBatchStream? = nil
-          first_batch : Columnar::RecordBatch? = nil
+          first_batch : Arrow::RecordBatch? = nil
           begin
             exec_stream = executor.call(sql, @tenant_context, cancel)
             stream = exec_stream
@@ -2306,7 +2310,7 @@ module Querious
           rows_sent = 0_i64
           scanned_bytes = 0_i64
           stream : RecordBatchStream? = nil
-          first_batch : Columnar::RecordBatch? = nil
+          first_batch : Arrow::RecordBatch? = nil
           begin
             exec_stream, ctx = execute_local_plan_stream(plan, cancel)
             stream = exec_stream
@@ -2349,7 +2353,7 @@ module Querious
 
         # Streams up to `limit` logical rows from `batch` starting at `start_offset`.
         private def emit_batch_rows(
-          batch : Columnar::RecordBatch,
+          batch : Arrow::RecordBatch,
           start_offset : Int32,
           limit : Int32,
           result_formats : Array(Int16)? = nil,
@@ -2730,7 +2734,7 @@ module Querious
                        "42501"
                      when Security::AuthenticationError
                        "28P01"
-                     when SQL::ParseError
+                     when SqlParser::ParseError
                        "42601"
                      when SchemaError
                        (ex.message || "").includes?("Table ") ? "42P01" : "42000"

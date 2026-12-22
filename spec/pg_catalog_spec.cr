@@ -3,18 +3,18 @@ require "./spec_helper"
 private def register_empty_table(
   session : Querious::Session,
   name : String,
-  schema : Querious::Columnar::Schema,
+  schema : Arrow::Schema,
 ) : Querious::MemoryTable
-  session.register_batches(name, schema, [] of Querious::Columnar::RecordBatch)
+  session.register_batches(name, schema, [] of Arrow::RecordBatch)
 end
 
 describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)" do
   it "dynamically exposes tables in information_schema.tables including tables registered after PgServer starts" do
     with_checked_pool do |pool|
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      spans_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("duration_ns", Querious::Columnar::DataType.int64, nullable: false),
+      spans_schema = Arrow::Schema.new([
+        Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("duration_ns", Arrow::DataType.int64, nullable: false),
       ])
       spans_tbl = register_empty_table(session, "spans", spans_schema)
 
@@ -45,8 +45,8 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
           all_rows.should contain(["pg_catalog", "pg_class", "VIEW"])
 
           # Dynamically register a new table in `public` AND a new schema `analytics` AFTER server start
-          logs_schema = Querious::Columnar::Schema.new([
-            Querious::Columnar::Field.new("body", Querious::Columnar::DataType.utf8_view, nullable: true),
+          logs_schema = Arrow::Schema.new([
+            Arrow::Field.new("body", Arrow::DataType.utf8_view, nullable: true),
           ])
           logs_tbl = register_empty_table(session, "logs", logs_schema)
 
@@ -85,19 +85,19 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
   it "exposes accurate column metadata and PostgreSQL data types in information_schema.columns and schemata" do
     with_checked_pool do |pool|
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      rich_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("span_id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("status_code", Querious::Columnar::DataType.int32, nullable: true),
-        Querious::Columnar::Field.new("shard_id", Querious::Columnar::DataType.int16, nullable: false),
-        Querious::Columnar::Field.new("duration_ms", Querious::Columnar::DataType.float64, nullable: true),
-        Querious::Columnar::Field.new("sample_rate", Querious::Columnar::DataType.float32, nullable: true),
-        Querious::Columnar::Field.new("is_error", Querious::Columnar::DataType.boolean, nullable: false),
-        Querious::Columnar::Field.new("payload", Querious::Columnar::DataType.binary_view, nullable: true),
-        Querious::Columnar::Field.new("event_date", Querious::Columnar::DataType.date32, nullable: false),
-        Querious::Columnar::Field.new("start_time", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, timezone: "UTC"), nullable: false),
-        Querious::Columnar::Field.new("local_time", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Microsecond), nullable: true),
-        Querious::Columnar::Field.new("cost", Querious::Columnar::DataType.decimal128(18, 4), nullable: true),
+      rich_schema = Arrow::Schema.new([
+        Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("span_id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("status_code", Arrow::DataType.int32, nullable: true),
+        Arrow::Field.new("shard_id", Arrow::DataType.int16, nullable: false),
+        Arrow::Field.new("duration_ms", Arrow::DataType.float64, nullable: true),
+        Arrow::Field.new("sample_rate", Arrow::DataType.float32, nullable: true),
+        Arrow::Field.new("is_error", Arrow::DataType.boolean, nullable: false),
+        Arrow::Field.new("payload", Arrow::DataType.binary_view, nullable: true),
+        Arrow::Field.new("event_date", Arrow::DataType.date32, nullable: false),
+        Arrow::Field.new("start_time", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, timezone: "UTC"), nullable: false),
+        Arrow::Field.new("local_time", Arrow::DataType.timestamp(Arrow::TimeUnit::Microsecond), nullable: true),
+        Arrow::Field.new("cost", Arrow::DataType.decimal128(18, 4), nullable: true),
       ])
       spans_tbl = register_empty_table(session, "spans", rich_schema)
       session.register_schema("custom_ns")
@@ -182,11 +182,11 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
           pt_empty.should be_empty
 
           # Register a table dynamically after connection is open
-          spans_schema = Querious::Columnar::Schema.new([
-            Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-            Querious::Columnar::Field.new("duration", Querious::Columnar::DataType.int64, nullable: true),
-            Querious::Columnar::Field.new("ok", Querious::Columnar::DataType.boolean, nullable: false),
-            Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, timezone: "UTC"), nullable: false),
+          spans_schema = Arrow::Schema.new([
+            Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
+            Arrow::Field.new("duration", Arrow::DataType.int64, nullable: true),
+            Arrow::Field.new("ok", Arrow::DataType.boolean, nullable: false),
+            Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, timezone: "UTC"), nullable: false),
           ])
           spans_tbl = register_empty_table(session, "spans", spans_schema)
 
@@ -272,15 +272,15 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
     with_checked_pool do |pool|
       default_session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
 
-      span_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("note", Querious::Columnar::DataType.utf8_view, nullable: false),
+      span_schema = Arrow::Schema.new([
+        Arrow::Field.new("note", Arrow::DataType.utf8_view, nullable: false),
       ])
-      acme_batch = Querious::Columnar::RecordBatch.new(span_schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["information_schema.tables"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
-      beta_batch = Querious::Columnar::RecordBatch.new(span_schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["beta-row"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      acme_batch = Arrow::RecordBatch.new(span_schema, [
+        Arrow::Utf8ViewArray.from_values(["information_schema.tables"], pool: pool),
+      ] of Arrow::ColumnArray)
+      beta_batch = Arrow::RecordBatch.new(span_schema, [
+        Arrow::Utf8ViewArray.from_values(["beta-row"], pool: pool),
+      ] of Arrow::ColumnArray)
 
       auth = Querious::Security::AuthProvider.new
       auth.add_api_key("acme-key", "acme", [Querious::Security::Role::Query])
@@ -464,9 +464,9 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("pg-catalog-spec", maximum: 2)
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: true),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: true),
       ])
       tbl = register_empty_table(session, "metrics", schema)
 
@@ -516,9 +516,9 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
   it "executes verbatim PostgreSQL 16 psql \\dn, \\dt, and \\d <table> catalog queries" do
     with_checked_pool do |pool|
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      tbl_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: false),
+      tbl_schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
       ])
       tbl = register_empty_table(session, "spans", tbl_schema)
       server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)

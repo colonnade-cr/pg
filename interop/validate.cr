@@ -87,34 +87,34 @@ psql = find_psql_bin
 psql_major = psql_major_version(psql)
 puts "  · Using psql: #{psql} (major version #{psql_major})"
 
-pool = Querious::Columnar::MemoryPool.new
+pool = Arrow::MemoryPool.new
 session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
 
-items_schema = Querious::Columnar::Schema.new([
-  Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-  Querious::Columnar::Field.new("dept_id", Querious::Columnar::DataType.int64, nullable: false),
-  Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: true),
-  Querious::Columnar::Field.new("price", Querious::Columnar::DataType.float64, nullable: true),
-  Querious::Columnar::Field.new("active", Querious::Columnar::DataType.boolean, nullable: true),
+items_schema = Arrow::Schema.new([
+  Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+  Arrow::Field.new("dept_id", Arrow::DataType.int64, nullable: false),
+  Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: true),
+  Arrow::Field.new("price", Arrow::DataType.float64, nullable: true),
+  Arrow::Field.new("active", Arrow::DataType.boolean, nullable: true),
 ])
 
-items_batch = Querious::Columnar::RecordBatch.new(items_schema, [
-  Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64, 5_i64], pool: pool),
-  Querious::Columnar::Int64Array.from_values([10_i64, 20_i64, 10_i64, 10_i64, 20_i64], pool: pool),
-  Querious::Columnar::Utf8ViewArray.from_nullable(["widget", "gadget", "bolt", "nut", nil], pool: pool),
-  Querious::Columnar::Float64Array.from_nullable([10.5, 50.0, nil, 30.0, 25.0], pool: pool),
-  Querious::Columnar::BooleanArray.from_nullable([true, false, true, nil, false], pool: pool),
-] of Querious::Columnar::ColumnArray)
+items_batch = Arrow::RecordBatch.new(items_schema, [
+  Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64, 5_i64], pool: pool),
+  Arrow::Int64Array.from_values([10_i64, 20_i64, 10_i64, 10_i64, 20_i64], pool: pool),
+  Arrow::Utf8ViewArray.from_nullable(["widget", "gadget", "bolt", "nut", nil], pool: pool),
+  Arrow::Float64Array.from_nullable([10.5, 50.0, nil, 30.0, 25.0], pool: pool),
+  Arrow::BooleanArray.from_nullable([true, false, true, nil, false], pool: pool),
+] of Arrow::ColumnArray)
 
-depts_schema = Querious::Columnar::Schema.new([
-  Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-  Querious::Columnar::Field.new("dept_name", Querious::Columnar::DataType.utf8_view, nullable: false),
+depts_schema = Arrow::Schema.new([
+  Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+  Arrow::Field.new("dept_name", Arrow::DataType.utf8_view, nullable: false),
 ])
 
-depts_batch = Querious::Columnar::RecordBatch.new(depts_schema, [
-  Querious::Columnar::Int64Array.from_values([10_i64, 20_i64], pool: pool),
-  Querious::Columnar::Utf8ViewArray.from_values(["hardware", "electronics"], pool: pool),
-] of Querious::Columnar::ColumnArray)
+depts_batch = Arrow::RecordBatch.new(depts_schema, [
+  Arrow::Int64Array.from_values([10_i64, 20_i64], pool: pool),
+  Arrow::Utf8ViewArray.from_values(["hardware", "electronics"], pool: pool),
+] of Arrow::ColumnArray)
 
 items_table = session.register_batches("items", items_schema, [items_batch])
 depts_table = session.register_batches("departments", depts_schema, [depts_batch])

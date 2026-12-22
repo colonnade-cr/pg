@@ -1,3 +1,4 @@
+require "sync"
 require "querious-engine"
 require "querious-metrics"
 require "./pgwire"
@@ -40,7 +41,7 @@ module Querious
         {OID_NUMERIC, "numeric", PG_CATALOG_OID, -1_i16, "b"},
       ]
 
-      @@register_mutex = Mutex.new
+      @@register_mutex = Sync::Mutex.new
 
       # Registers virtual `information_schema` and `pg_catalog` schemas (plus
       # common PG catalog helper UDFs) on `session` idempotently.
@@ -95,9 +96,9 @@ module Querious
         100_000_i32 + (fnv1a_32("#{schema_name}.#{table_name}") % 1_000_000_000_u32).to_i32
       end
 
-      # Maps a Querious `Columnar::DataType` to its PostgreSQL
+      # Maps a Querious `Arrow::DataType` to its PostgreSQL
       # `information_schema.columns.data_type` SQL type name.
-      def self.pg_data_type(data_type : Columnar::DataType) : String
+      def self.pg_data_type(data_type : Arrow::DataType) : String
         case data_type.kind
         when .boolean?
           "boolean"
@@ -126,9 +127,9 @@ module Querious
         end
       end
 
-      # Maps a Querious `Columnar::DataType` to its PostgreSQL
+      # Maps a Querious `Arrow::DataType` to its PostgreSQL
       # `information_schema.columns.udt_name` internal type name.
-      def self.pg_udt_name(data_type : Columnar::DataType) : String
+      def self.pg_udt_name(data_type : Arrow::DataType) : String
         case data_type.kind
         when .boolean?
           "bool"
@@ -580,118 +581,118 @@ module Querious
 
       private def self.register_helper_udfs(session : Querious::Session, owner : String = "querious") : Nil
         unless session.udf?("pg_encoding_to_char")
-          session.register_udf("pg_encoding_to_char", Columnar::DataType.utf8_view, nullable: false) do |args, pool|
+          session.register_udf("pg_encoding_to_char", Arrow::DataType.utf8_view, nullable: false) do |args, pool|
             len = args.empty? ? 1 : args[0].length
             vals = Array(String).new(len) do |i|
               code = args.empty? ? 6_i64 : extract_int64(args[0], i, 6_i64)
               PgCatalog.encoding_to_char(code)
             end
-            Columnar::Utf8ViewArray.from_values(vals, pool: pool)
+            Arrow::Utf8ViewArray.from_values(vals, pool: pool)
           end
         end
 
         unless session.udf?("pg_table_is_visible")
-          session.register_udf("pg_table_is_visible", Columnar::DataType.boolean, nullable: false) do |args, pool|
+          session.register_udf("pg_table_is_visible", Arrow::DataType.boolean, nullable: false) do |args, pool|
             len = args.empty? ? 1 : args[0].length
-            Columnar::BooleanArray.from_values(Array(Bool).new(len, true), pool: pool)
+            Arrow::BooleanArray.from_values(Array(Bool).new(len, true), pool: pool)
           end
         end
 
         unless session.udf?("pg_relation_is_visible")
-          session.register_udf("pg_relation_is_visible", Columnar::DataType.boolean, nullable: false) do |args, pool|
+          session.register_udf("pg_relation_is_visible", Arrow::DataType.boolean, nullable: false) do |args, pool|
             len = args.empty? ? 1 : args[0].length
-            Columnar::BooleanArray.from_values(Array(Bool).new(len, true), pool: pool)
+            Arrow::BooleanArray.from_values(Array(Bool).new(len, true), pool: pool)
           end
         end
 
         unless session.udf?("pg_type_is_visible")
-          session.register_udf("pg_type_is_visible", Columnar::DataType.boolean, nullable: false) do |args, pool|
+          session.register_udf("pg_type_is_visible", Arrow::DataType.boolean, nullable: false) do |args, pool|
             len = args.empty? ? 1 : args[0].length
-            Columnar::BooleanArray.from_values(Array(Bool).new(len, true), pool: pool)
+            Arrow::BooleanArray.from_values(Array(Bool).new(len, true), pool: pool)
           end
         end
 
         unless session.udf?("pg_relation_is_publishable")
-          session.register_udf("pg_relation_is_publishable", Columnar::DataType.boolean, nullable: false) do |args, pool|
+          session.register_udf("pg_relation_is_publishable", Arrow::DataType.boolean, nullable: false) do |args, pool|
             len = args.empty? ? 1 : args[0].length
-            Columnar::BooleanArray.from_values(Array(Bool).new(len, false), pool: pool)
+            Arrow::BooleanArray.from_values(Array(Bool).new(len, false), pool: pool)
           end
         end
 
         unless session.udf?("pg_get_userbyid")
           owner_name = owner
-          session.register_udf("pg_get_userbyid", Columnar::DataType.utf8_view, nullable: false) do |args, pool|
+          session.register_udf("pg_get_userbyid", Arrow::DataType.utf8_view, nullable: false) do |args, pool|
             len = args.empty? ? 1 : args[0].length
-            Columnar::Utf8ViewArray.from_values(Array(String).new(len, owner_name), pool: pool)
+            Arrow::Utf8ViewArray.from_values(Array(String).new(len, owner_name), pool: pool)
           end
         end
 
         {"pg_get_expr", "pg_get_statisticsobjdef_columns", "pg_get_constraintdef", "pg_get_indexdef", "pg_get_triggerdef", "pg_get_ruledef", "obj_description", "col_description"}.each do |fn_name|
           unless session.udf?(fn_name)
-            session.register_udf(fn_name, Columnar::DataType.utf8_view, nullable: true) do |args, pool|
+            session.register_udf(fn_name, Arrow::DataType.utf8_view, nullable: true) do |args, pool|
               len = args.empty? ? 1 : args[0].length
-              Columnar::Utf8ViewArray.from_nullable(Array(String?).new(len, nil), pool: pool)
+              Arrow::Utf8ViewArray.from_nullable(Array(String?).new(len, nil), pool: pool)
             end
           end
         end
 
         unless session.udf?("pg_table_size")
-          session.register_udf("pg_table_size", Columnar::DataType.int64, nullable: false) do |args, pool|
+          session.register_udf("pg_table_size", Arrow::DataType.int64, nullable: false) do |args, pool|
             len = args.empty? ? 1 : args[0].length
-            Columnar::Int64Array.from_values(Array(Int64).new(len, 0_i64), pool: pool)
+            Arrow::Int64Array.from_values(Array(Int64).new(len, 0_i64), pool: pool)
           end
         end
 
         unless session.udf?("pg_regex_match")
-          session.register_udf("pg_regex_match", Columnar::DataType.boolean, nullable: true) do |args, pool|
+          session.register_udf("pg_regex_match", Arrow::DataType.boolean, nullable: true) do |args, pool|
             eval_pg_regex(args, pool, case_insensitive: false)
           end
         end
 
         unless session.udf?("pg_regex_imatch")
-          session.register_udf("pg_regex_imatch", Columnar::DataType.boolean, nullable: true) do |args, pool|
+          session.register_udf("pg_regex_imatch", Arrow::DataType.boolean, nullable: true) do |args, pool|
             eval_pg_regex(args, pool, case_insensitive: true)
           end
         end
 
         unless session.udf?("format_type")
-          session.register_udf("format_type", Columnar::DataType.utf8_view, nullable: false) do |args, pool|
+          session.register_udf("format_type", Arrow::DataType.utf8_view, nullable: false) do |args, pool|
             len = args.empty? ? 1 : args[0].length
             vals = Array(String).new(len) do |i|
               oid = args.empty? ? OID_TEXT : extract_int64(args[0], i, OID_TEXT.to_i64).to_i32
               PgCatalog.format_type_name(oid)
             end
-            Columnar::Utf8ViewArray.from_values(vals, pool: pool)
+            Arrow::Utf8ViewArray.from_values(vals, pool: pool)
           end
         end
 
         unless session.udf?("quote_ident")
-          session.register_udf("quote_ident", Columnar::DataType.utf8_view, nullable: true) do |args, pool|
+          session.register_udf("quote_ident", Arrow::DataType.utf8_view, nullable: true) do |args, pool|
             if args.empty?
-              Columnar::Utf8ViewArray.from_nullable([nil.as(String?)], pool: pool)
+              Arrow::Utf8ViewArray.from_nullable([nil.as(String?)], pool: pool)
             else
               col = args[0]
               vals = Array(String?).new(col.length) do |i|
                 if col.null?(i)
                   nil
-                elsif col.is_a?(Columnar::Utf8ViewArray)
+                elsif col.is_a?(Arrow::Utf8ViewArray)
                   s = String.new(col.raw_bytes(i))
                   /\A[a-z_][a-z0-9_]*\z/.matches?(s) ? s : "\"#{s.gsub('"', "\"\"")}\""
                 else
                   nil
                 end
               end
-              Columnar::Utf8ViewArray.from_nullable(vals, pool: pool)
+              Arrow::Utf8ViewArray.from_nullable(vals, pool: pool)
             end
           end
         end
       end
 
       private def self.eval_pg_regex(
-        args : Array(Columnar::ColumnArray),
-        pool : Columnar::MemoryPool,
+        args : Array(Arrow::ColumnArray),
+        pool : Arrow::MemoryPool,
         case_insensitive : Bool,
-      ) : Columnar::BooleanArray
+      ) : Arrow::BooleanArray
         raise ArgumentError.new("pg_regex_match expects 2 arguments") unless args.size == 2
         lhs = args[0]
         rhs = args[1]
@@ -702,7 +703,7 @@ module Querious
         vals = Array(Bool?).new(len) do |i|
           if lhs.null?(i) || rhs.null?(i)
             nil
-          elsif lhs.is_a?(Columnar::Utf8ViewArray) && rhs.is_a?(Columnar::Utf8ViewArray)
+          elsif lhs.is_a?(Arrow::Utf8ViewArray) && rhs.is_a?(Arrow::Utf8ViewArray)
             s = String.new(lhs.raw_bytes(i))
             pat = String.new(rhs.raw_bytes(i))
             re = if cached_pat == pat && (r = cached_re)
@@ -716,17 +717,17 @@ module Querious
             false
           end
         end
-        Columnar::BooleanArray.from_nullable(vals, pool: pool)
+        Arrow::BooleanArray.from_nullable(vals, pool: pool)
       end
 
-      private def self.extract_int64(col : Columnar::ColumnArray, row : Int32, default : Int64) : Int64
+      private def self.extract_int64(col : Arrow::ColumnArray, row : Int32, default : Int64) : Int64
         return default if col.null?(row)
         case col
-        when Columnar::Int64Array then col.raw_value(row)
-        when Columnar::Int32Array then col.raw_value(row).to_i64
-        when Columnar::Int16Array then col.raw_value(row).to_i64
-        when Columnar::Int8Array  then col.raw_value(row).to_i64
-        else                           default
+        when Arrow::Int64Array then col.raw_value(row)
+        when Arrow::Int32Array then col.raw_value(row).to_i64
+        when Arrow::Int16Array then col.raw_value(row).to_i64
+        when Arrow::Int8Array  then col.raw_value(row).to_i64
+        else                        default
         end
       end
 
@@ -738,11 +739,11 @@ module Querious
       class InformationSchemaTablesTable
         include TableProvider
 
-        SCHEMA = Columnar::Schema.new([
-          Columnar::Field.new("table_catalog", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("table_schema", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("table_name", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("table_type", Columnar::DataType.utf8_view, nullable: false),
+        SCHEMA = Arrow::Schema.new([
+          Arrow::Field.new("table_catalog", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("table_schema", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("table_name", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("table_type", Arrow::DataType.utf8_view, nullable: false),
         ])
 
         @session : Session
@@ -751,7 +752,7 @@ module Querious
         def initialize(@session : Session, @database_name : String)
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           SCHEMA
         end
 
@@ -781,13 +782,13 @@ module Querious
 
             next nil if rows.empty?
 
-            cols = Array(Columnar::ColumnArray).new(4)
+            cols = Array(Arrow::ColumnArray).new(4)
             begin
-              cols << Columnar::Utf8ViewArray.from_values(rows.map(&.[0]), pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(rows.map(&.[1]), pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(rows.map(&.[2]), pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(rows.map(&.[3]), pool: pool)
-              Columnar::RecordBatch.new(SCHEMA, cols)
+              cols << Arrow::Utf8ViewArray.from_values(rows.map(&.[0]), pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(rows.map(&.[1]), pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(rows.map(&.[2]), pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(rows.map(&.[3]), pool: pool)
+              Arrow::RecordBatch.new(SCHEMA, cols)
             rescue ex
               cols.each(&.release)
               raise ex
@@ -800,15 +801,15 @@ module Querious
       class InformationSchemaColumnsTable
         include TableProvider
 
-        SCHEMA = Columnar::Schema.new([
-          Columnar::Field.new("table_catalog", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("table_schema", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("table_name", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("column_name", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("ordinal_position", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("is_nullable", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("data_type", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("udt_name", Columnar::DataType.utf8_view, nullable: false),
+        SCHEMA = Arrow::Schema.new([
+          Arrow::Field.new("table_catalog", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("table_schema", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("table_name", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("column_name", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("ordinal_position", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("is_nullable", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("data_type", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("udt_name", Arrow::DataType.utf8_view, nullable: false),
         ])
 
         @session : Session
@@ -817,7 +818,7 @@ module Querious
         def initialize(@session : Session, @database_name : String)
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           SCHEMA
         end
 
@@ -864,17 +865,17 @@ module Querious
 
             next nil if col_names.empty?
 
-            cols = Array(Columnar::ColumnArray).new(8)
+            cols = Array(Arrow::ColumnArray).new(8)
             begin
-              cols << Columnar::Utf8ViewArray.from_values(catalogs, pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(schemas, pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(tables, pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(col_names, pool: pool)
-              cols << Columnar::Int32Array.from_values(ordinals, pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(nullables, pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(data_types, pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(udt_names, pool: pool)
-              Columnar::RecordBatch.new(SCHEMA, cols)
+              cols << Arrow::Utf8ViewArray.from_values(catalogs, pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(schemas, pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(tables, pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(col_names, pool: pool)
+              cols << Arrow::Int32Array.from_values(ordinals, pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(nullables, pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(data_types, pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(udt_names, pool: pool)
+              Arrow::RecordBatch.new(SCHEMA, cols)
             rescue ex
               cols.each(&.release)
               raise ex
@@ -887,10 +888,10 @@ module Querious
       class InformationSchemaSchemataTable
         include TableProvider
 
-        SCHEMA = Columnar::Schema.new([
-          Columnar::Field.new("catalog_name", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("schema_name", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("schema_owner", Columnar::DataType.utf8_view, nullable: false),
+        SCHEMA = Arrow::Schema.new([
+          Arrow::Field.new("catalog_name", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("schema_name", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("schema_owner", Arrow::DataType.utf8_view, nullable: false),
         ])
 
         @session : Session
@@ -900,7 +901,7 @@ module Querious
         def initialize(@session : Session, @database_name : String, @owner : String)
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           SCHEMA
         end
 
@@ -920,12 +921,12 @@ module Querious
             sch_names = session.default_catalog.schema_names.sort
             next nil if sch_names.empty?
 
-            cols = Array(Columnar::ColumnArray).new(3)
+            cols = Array(Arrow::ColumnArray).new(3)
             begin
-              cols << Columnar::Utf8ViewArray.from_values(Array(String).new(sch_names.size, db_name), pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(sch_names, pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(Array(String).new(sch_names.size, owner), pool: pool)
-              Columnar::RecordBatch.new(SCHEMA, cols)
+              cols << Arrow::Utf8ViewArray.from_values(Array(String).new(sch_names.size, db_name), pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(sch_names, pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(Array(String).new(sch_names.size, owner), pool: pool)
+              Arrow::RecordBatch.new(SCHEMA, cols)
             rescue ex
               cols.each(&.release)
               raise ex
@@ -942,15 +943,15 @@ module Querious
       class PgTablesTable
         include TableProvider
 
-        SCHEMA = Columnar::Schema.new([
-          Columnar::Field.new("schemaname", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("tablename", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("tableowner", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("tablespace", Columnar::DataType.utf8_view, nullable: true),
-          Columnar::Field.new("hasindexes", Columnar::DataType.boolean, nullable: false),
-          Columnar::Field.new("hasrules", Columnar::DataType.boolean, nullable: false),
-          Columnar::Field.new("hastriggers", Columnar::DataType.boolean, nullable: false),
-          Columnar::Field.new("rowsecurity", Columnar::DataType.boolean, nullable: false),
+        SCHEMA = Arrow::Schema.new([
+          Arrow::Field.new("schemaname", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("tablename", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("tableowner", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("tablespace", Arrow::DataType.utf8_view, nullable: true),
+          Arrow::Field.new("hasindexes", Arrow::DataType.boolean, nullable: false),
+          Arrow::Field.new("hasrules", Arrow::DataType.boolean, nullable: false),
+          Arrow::Field.new("hastriggers", Arrow::DataType.boolean, nullable: false),
+          Arrow::Field.new("rowsecurity", Arrow::DataType.boolean, nullable: false),
         ])
 
         @session : Session
@@ -959,7 +960,7 @@ module Querious
         def initialize(@session : Session, @owner : String)
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           SCHEMA
         end
 
@@ -993,17 +994,17 @@ module Querious
             count = tablenames.size
             next nil if count == 0
 
-            cols = Array(Columnar::ColumnArray).new(8)
+            cols = Array(Arrow::ColumnArray).new(8)
             begin
-              cols << Columnar::Utf8ViewArray.from_values(schemanames, pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(tablenames, pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(Array(String).new(count, owner), pool: pool)
-              cols << Columnar::Utf8ViewArray.from_nullable(Array(String?).new(count, nil), pool: pool)
-              cols << Columnar::BooleanArray.from_values(Array(Bool).new(count, false), pool: pool)
-              cols << Columnar::BooleanArray.from_values(Array(Bool).new(count, false), pool: pool)
-              cols << Columnar::BooleanArray.from_values(Array(Bool).new(count, false), pool: pool)
-              cols << Columnar::BooleanArray.from_values(Array(Bool).new(count, false), pool: pool)
-              Columnar::RecordBatch.new(SCHEMA, cols)
+              cols << Arrow::Utf8ViewArray.from_values(schemanames, pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(tablenames, pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(Array(String).new(count, owner), pool: pool)
+              cols << Arrow::Utf8ViewArray.from_nullable(Array(String?).new(count, nil), pool: pool)
+              cols << Arrow::BooleanArray.from_values(Array(Bool).new(count, false), pool: pool)
+              cols << Arrow::BooleanArray.from_values(Array(Bool).new(count, false), pool: pool)
+              cols << Arrow::BooleanArray.from_values(Array(Bool).new(count, false), pool: pool)
+              cols << Arrow::BooleanArray.from_values(Array(Bool).new(count, false), pool: pool)
+              Arrow::RecordBatch.new(SCHEMA, cols)
             rescue ex
               cols.each(&.release)
               raise ex
@@ -1016,10 +1017,10 @@ module Querious
       class PgNamespaceTable
         include TableProvider
 
-        SCHEMA = Columnar::Schema.new([
-          Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("nspname", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("nspowner", Columnar::DataType.int32, nullable: false),
+        SCHEMA = Arrow::Schema.new([
+          Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("nspname", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("nspowner", Arrow::DataType.int32, nullable: false),
         ])
 
         @session : Session
@@ -1027,7 +1028,7 @@ module Querious
         def initialize(@session : Session)
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           SCHEMA
         end
 
@@ -1048,12 +1049,12 @@ module Querious
             oids = sch_names.map { |name| PgCatalog.namespace_oid(name) }
             owners = Array(Int32).new(sch_names.size, DEFAULT_OWNER_OID)
 
-            cols = Array(Columnar::ColumnArray).new(3)
+            cols = Array(Arrow::ColumnArray).new(3)
             begin
-              cols << Columnar::Int32Array.from_values(oids, pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(sch_names, pool: pool)
-              cols << Columnar::Int32Array.from_values(owners, pool: pool)
-              Columnar::RecordBatch.new(SCHEMA, cols)
+              cols << Arrow::Int32Array.from_values(oids, pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(sch_names, pool: pool)
+              cols << Arrow::Int32Array.from_values(owners, pool: pool)
+              Arrow::RecordBatch.new(SCHEMA, cols)
             rescue ex
               cols.each(&.release)
               raise ex
@@ -1066,26 +1067,26 @@ module Querious
       class PgClassTable
         include TableProvider
 
-        SCHEMA = Columnar::Schema.new([
-          Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("relname", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("relnamespace", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("relkind", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("relowner", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("relam", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("relchecks", Columnar::DataType.int16, nullable: false),
-          Columnar::Field.new("relhasindex", Columnar::DataType.boolean, nullable: false),
-          Columnar::Field.new("relhasrules", Columnar::DataType.boolean, nullable: false),
-          Columnar::Field.new("relhastriggers", Columnar::DataType.boolean, nullable: false),
-          Columnar::Field.new("relrowsecurity", Columnar::DataType.boolean, nullable: false),
-          Columnar::Field.new("relforcerowsecurity", Columnar::DataType.boolean, nullable: false),
-          Columnar::Field.new("relispartition", Columnar::DataType.boolean, nullable: false),
-          Columnar::Field.new("reltablespace", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("reloftype", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("relpersistence", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("relreplident", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("reltoastrelid", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("relpartbound", Columnar::DataType.utf8_view, nullable: true),
+        SCHEMA = Arrow::Schema.new([
+          Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("relname", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("relnamespace", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("relkind", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("relowner", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("relam", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("relchecks", Arrow::DataType.int16, nullable: false),
+          Arrow::Field.new("relhasindex", Arrow::DataType.boolean, nullable: false),
+          Arrow::Field.new("relhasrules", Arrow::DataType.boolean, nullable: false),
+          Arrow::Field.new("relhastriggers", Arrow::DataType.boolean, nullable: false),
+          Arrow::Field.new("relrowsecurity", Arrow::DataType.boolean, nullable: false),
+          Arrow::Field.new("relforcerowsecurity", Arrow::DataType.boolean, nullable: false),
+          Arrow::Field.new("relispartition", Arrow::DataType.boolean, nullable: false),
+          Arrow::Field.new("reltablespace", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("reloftype", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("relpersistence", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("relreplident", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("reltoastrelid", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("relpartbound", Arrow::DataType.utf8_view, nullable: true),
         ])
 
         @session : Session
@@ -1093,7 +1094,7 @@ module Querious
         def initialize(@session : Session)
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           SCHEMA
         end
 
@@ -1131,28 +1132,28 @@ module Querious
             n = oids.size
             next nil if n == 0
 
-            cols = Array(Columnar::ColumnArray).new(18)
+            cols = Array(Arrow::ColumnArray).new(18)
             begin
-              cols << Columnar::Int32Array.from_values(oids, pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(relnames, pool: pool)
-              cols << Columnar::Int32Array.from_values(relnamespaces, pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(relkinds, pool: pool)
-              cols << Columnar::Int32Array.from_values(Array(Int32).new(n, DEFAULT_OWNER_OID), pool: pool)
-              cols << Columnar::Int32Array.from_values(Array(Int32).new(n, 2_i32), pool: pool)
-              cols << Columnar::Int16Array.from_values(Array(Int16).new(n, 0_i16), pool: pool)
-              cols << Columnar::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool)
-              cols << Columnar::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool)
-              cols << Columnar::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool)
-              cols << Columnar::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool)
-              cols << Columnar::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool)
-              cols << Columnar::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool)
-              cols << Columnar::Int32Array.from_values(Array(Int32).new(n, 0_i32), pool: pool)
-              cols << Columnar::Int32Array.from_values(Array(Int32).new(n, 0_i32), pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(Array(String).new(n, "p"), pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(Array(String).new(n, "d"), pool: pool)
-              cols << Columnar::Int32Array.from_values(Array(Int32).new(n, 0_i32), pool: pool)
-              cols << Columnar::Utf8ViewArray.from_nullable(Array(String?).new(n, nil), pool: pool)
-              Columnar::RecordBatch.new(SCHEMA, cols)
+              cols << Arrow::Int32Array.from_values(oids, pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(relnames, pool: pool)
+              cols << Arrow::Int32Array.from_values(relnamespaces, pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(relkinds, pool: pool)
+              cols << Arrow::Int32Array.from_values(Array(Int32).new(n, DEFAULT_OWNER_OID), pool: pool)
+              cols << Arrow::Int32Array.from_values(Array(Int32).new(n, 2_i32), pool: pool)
+              cols << Arrow::Int16Array.from_values(Array(Int16).new(n, 0_i16), pool: pool)
+              cols << Arrow::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool)
+              cols << Arrow::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool)
+              cols << Arrow::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool)
+              cols << Arrow::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool)
+              cols << Arrow::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool)
+              cols << Arrow::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool)
+              cols << Arrow::Int32Array.from_values(Array(Int32).new(n, 0_i32), pool: pool)
+              cols << Arrow::Int32Array.from_values(Array(Int32).new(n, 0_i32), pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(Array(String).new(n, "p"), pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(Array(String).new(n, "d"), pool: pool)
+              cols << Arrow::Int32Array.from_values(Array(Int32).new(n, 0_i32), pool: pool)
+              cols << Arrow::Utf8ViewArray.from_nullable(Array(String?).new(n, nil), pool: pool)
+              Arrow::RecordBatch.new(SCHEMA, cols)
             rescue ex
               cols.each(&.release)
               raise ex
@@ -1165,21 +1166,21 @@ module Querious
       class PgAttributeTable
         include TableProvider
 
-        SCHEMA = Columnar::Schema.new([
-          Columnar::Field.new("attrelid", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("attname", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("atttypid", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("attnum", Columnar::DataType.int16, nullable: false),
-          Columnar::Field.new("attnotnull", Columnar::DataType.boolean, nullable: false),
-          Columnar::Field.new("attisdropped", Columnar::DataType.boolean, nullable: false),
-          Columnar::Field.new("atttypmod", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("atthasdef", Columnar::DataType.boolean, nullable: false),
-          Columnar::Field.new("attcollation", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("attidentity", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("attgenerated", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("attstorage", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("attcompression", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("attstattarget", Columnar::DataType.int32, nullable: false),
+        SCHEMA = Arrow::Schema.new([
+          Arrow::Field.new("attrelid", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("attname", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("atttypid", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("attnum", Arrow::DataType.int16, nullable: false),
+          Arrow::Field.new("attnotnull", Arrow::DataType.boolean, nullable: false),
+          Arrow::Field.new("attisdropped", Arrow::DataType.boolean, nullable: false),
+          Arrow::Field.new("atttypmod", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("atthasdef", Arrow::DataType.boolean, nullable: false),
+          Arrow::Field.new("attcollation", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("attidentity", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("attgenerated", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("attstorage", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("attcompression", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("attstattarget", Arrow::DataType.int32, nullable: false),
         ])
 
         @session : Session
@@ -1187,7 +1188,7 @@ module Querious
         def initialize(@session : Session)
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           SCHEMA
         end
 
@@ -1229,23 +1230,23 @@ module Querious
             n = attnames.size
             next nil if n == 0
 
-            cols = Array(Columnar::ColumnArray).new(14)
+            cols = Array(Arrow::ColumnArray).new(14)
             begin
-              cols << Columnar::Int32Array.from_values(attrelids, pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(attnames, pool: pool)
-              cols << Columnar::Int32Array.from_values(atttypids, pool: pool)
-              cols << Columnar::Int16Array.from_values(attnums, pool: pool)
-              cols << Columnar::BooleanArray.from_values(attnotnulls, pool: pool)
-              cols << Columnar::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool)
-              cols << Columnar::Int32Array.from_values(Array(Int32).new(n, -1_i32), pool: pool)
-              cols << Columnar::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool)
-              cols << Columnar::Int32Array.from_values(Array(Int32).new(n, 0_i32), pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(Array(String).new(n, ""), pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(Array(String).new(n, ""), pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(Array(String).new(n, "x"), pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(Array(String).new(n, ""), pool: pool)
-              cols << Columnar::Int32Array.from_values(Array(Int32).new(n, -1_i32), pool: pool)
-              Columnar::RecordBatch.new(SCHEMA, cols)
+              cols << Arrow::Int32Array.from_values(attrelids, pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(attnames, pool: pool)
+              cols << Arrow::Int32Array.from_values(atttypids, pool: pool)
+              cols << Arrow::Int16Array.from_values(attnums, pool: pool)
+              cols << Arrow::BooleanArray.from_values(attnotnulls, pool: pool)
+              cols << Arrow::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool)
+              cols << Arrow::Int32Array.from_values(Array(Int32).new(n, -1_i32), pool: pool)
+              cols << Arrow::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool)
+              cols << Arrow::Int32Array.from_values(Array(Int32).new(n, 0_i32), pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(Array(String).new(n, ""), pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(Array(String).new(n, ""), pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(Array(String).new(n, "x"), pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(Array(String).new(n, ""), pool: pool)
+              cols << Arrow::Int32Array.from_values(Array(Int32).new(n, -1_i32), pool: pool)
+              Arrow::RecordBatch.new(SCHEMA, cols)
             rescue ex
               cols.each(&.release)
               raise ex
@@ -1258,16 +1259,16 @@ module Querious
       class PgTypeTable
         include TableProvider
 
-        SCHEMA = Columnar::Schema.new([
-          Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("typname", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("typnamespace", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("typlen", Columnar::DataType.int16, nullable: false),
-          Columnar::Field.new("typtype", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("typcollation", Columnar::DataType.int32, nullable: false),
+        SCHEMA = Arrow::Schema.new([
+          Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("typname", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("typnamespace", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("typlen", Arrow::DataType.int16, nullable: false),
+          Arrow::Field.new("typtype", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("typcollation", Arrow::DataType.int32, nullable: false),
         ])
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           SCHEMA
         end
 
@@ -1281,15 +1282,15 @@ module Querious
           fetch : Int64?,
         ) : ExecutionPlan
           Metrics::VirtualTableExec.new("pg_catalog.pg_type", SCHEMA, projection, fetch) do |pool|
-            cols = Array(Columnar::ColumnArray).new(6)
+            cols = Array(Arrow::ColumnArray).new(6)
             begin
-              cols << Columnar::Int32Array.from_values(PG_TYPES.map(&.[0]), pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(PG_TYPES.map(&.[1]), pool: pool)
-              cols << Columnar::Int32Array.from_values(PG_TYPES.map(&.[2]), pool: pool)
-              cols << Columnar::Int16Array.from_values(PG_TYPES.map(&.[3]), pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(PG_TYPES.map(&.[4]), pool: pool)
-              cols << Columnar::Int32Array.from_values(Array(Int32).new(PG_TYPES.size, 0_i32), pool: pool)
-              Columnar::RecordBatch.new(SCHEMA, cols)
+              cols << Arrow::Int32Array.from_values(PG_TYPES.map(&.[0]), pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(PG_TYPES.map(&.[1]), pool: pool)
+              cols << Arrow::Int32Array.from_values(PG_TYPES.map(&.[2]), pool: pool)
+              cols << Arrow::Int16Array.from_values(PG_TYPES.map(&.[3]), pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(PG_TYPES.map(&.[4]), pool: pool)
+              cols << Arrow::Int32Array.from_values(Array(Int32).new(PG_TYPES.size, 0_i32), pool: pool)
+              Arrow::RecordBatch.new(SCHEMA, cols)
             rescue ex
               cols.each(&.release)
               raise ex
@@ -1302,13 +1303,13 @@ module Querious
       class PgAmTable
         include TableProvider
 
-        SCHEMA = Columnar::Schema.new([
-          Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("amname", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("amtype", Columnar::DataType.utf8_view, nullable: false),
+        SCHEMA = Arrow::Schema.new([
+          Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("amname", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("amtype", Arrow::DataType.utf8_view, nullable: false),
         ])
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           SCHEMA
         end
 
@@ -1322,12 +1323,12 @@ module Querious
           fetch : Int64?,
         ) : ExecutionPlan
           Metrics::VirtualTableExec.new("pg_catalog.pg_am", SCHEMA, projection, fetch) do |pool|
-            cols = Array(Columnar::ColumnArray).new(3)
+            cols = Array(Arrow::ColumnArray).new(3)
             begin
-              cols << Columnar::Int32Array.from_values([2_i32], pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(["heap"], pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(["t"], pool: pool)
-              Columnar::RecordBatch.new(SCHEMA, cols)
+              cols << Arrow::Int32Array.from_values([2_i32], pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(["heap"], pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(["t"], pool: pool)
+              Arrow::RecordBatch.new(SCHEMA, cols)
             rescue ex
               cols.each(&.release)
               raise ex
@@ -1340,11 +1341,11 @@ module Querious
       class PgRolesTable
         include TableProvider
 
-        SCHEMA = Columnar::Schema.new([
-          Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("rolname", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("rolsuper", Columnar::DataType.boolean, nullable: false),
-          Columnar::Field.new("rolcanlogin", Columnar::DataType.boolean, nullable: false),
+        SCHEMA = Arrow::Schema.new([
+          Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("rolname", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("rolsuper", Arrow::DataType.boolean, nullable: false),
+          Arrow::Field.new("rolcanlogin", Arrow::DataType.boolean, nullable: false),
         ])
 
         @owner : String
@@ -1352,7 +1353,7 @@ module Querious
         def initialize(@owner : String)
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           SCHEMA
         end
 
@@ -1367,13 +1368,13 @@ module Querious
         ) : ExecutionPlan
           owner = @owner
           Metrics::VirtualTableExec.new("pg_catalog.pg_roles", SCHEMA, projection, fetch) do |pool|
-            cols = Array(Columnar::ColumnArray).new(4)
+            cols = Array(Arrow::ColumnArray).new(4)
             begin
-              cols << Columnar::Int32Array.from_values([DEFAULT_OWNER_OID], pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values([owner], pool: pool)
-              cols << Columnar::BooleanArray.from_values([true], pool: pool)
-              cols << Columnar::BooleanArray.from_values([true], pool: pool)
-              Columnar::RecordBatch.new(SCHEMA, cols)
+              cols << Arrow::Int32Array.from_values([DEFAULT_OWNER_OID], pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values([owner], pool: pool)
+              cols << Arrow::BooleanArray.from_values([true], pool: pool)
+              cols << Arrow::BooleanArray.from_values([true], pool: pool)
+              Arrow::RecordBatch.new(SCHEMA, cols)
             rescue ex
               cols.each(&.release)
               raise ex
@@ -1386,13 +1387,13 @@ module Querious
       class PgCollationTable
         include TableProvider
 
-        SCHEMA = Columnar::Schema.new([
-          Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("collname", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("collnamespace", Columnar::DataType.int32, nullable: false),
+        SCHEMA = Arrow::Schema.new([
+          Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("collname", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("collnamespace", Arrow::DataType.int32, nullable: false),
         ])
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           SCHEMA
         end
 
@@ -1406,12 +1407,12 @@ module Querious
           fetch : Int64?,
         ) : ExecutionPlan
           Metrics::VirtualTableExec.new("pg_catalog.pg_collation", SCHEMA, projection, fetch) do |pool|
-            cols = Array(Columnar::ColumnArray).new(3)
+            cols = Array(Arrow::ColumnArray).new(3)
             begin
-              cols << Columnar::Int32Array.from_values([100_i32], pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values(["default"], pool: pool)
-              cols << Columnar::Int32Array.from_values([PG_CATALOG_OID], pool: pool)
-              Columnar::RecordBatch.new(SCHEMA, cols)
+              cols << Arrow::Int32Array.from_values([100_i32], pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values(["default"], pool: pool)
+              cols << Arrow::Int32Array.from_values([PG_CATALOG_OID], pool: pool)
+              Arrow::RecordBatch.new(SCHEMA, cols)
             rescue ex
               cols.each(&.release)
               raise ex
@@ -1426,12 +1427,12 @@ module Querious
         include TableProvider
 
         @name : String
-        @schema : Columnar::Schema
+        @schema : Arrow::Schema
 
-        def initialize(@name : String, @schema : Columnar::Schema)
+        def initialize(@name : String, @schema : Arrow::Schema)
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           @schema
         end
 
@@ -1452,10 +1453,10 @@ module Querious
       class PgDatabaseTable
         include TableProvider
 
-        SCHEMA = Columnar::Schema.new([
-          Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
-          Columnar::Field.new("datname", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("datdba", Columnar::DataType.int32, nullable: false),
+        SCHEMA = Arrow::Schema.new([
+          Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("datname", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("datdba", Arrow::DataType.int32, nullable: false),
         ])
 
         @database_name : String
@@ -1463,7 +1464,7 @@ module Querious
         def initialize(@database_name : String)
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           SCHEMA
         end
 
@@ -1478,12 +1479,12 @@ module Querious
         ) : ExecutionPlan
           db_name = @database_name
           Metrics::VirtualTableExec.new("pg_catalog.pg_database", SCHEMA, projection, fetch) do |pool|
-            cols = Array(Columnar::ColumnArray).new(3)
+            cols = Array(Arrow::ColumnArray).new(3)
             begin
-              cols << Columnar::Int32Array.from_values([DEFAULT_DATABASE_OID], pool: pool)
-              cols << Columnar::Utf8ViewArray.from_values([db_name], pool: pool)
-              cols << Columnar::Int32Array.from_values([DEFAULT_OWNER_OID], pool: pool)
-              Columnar::RecordBatch.new(SCHEMA, cols)
+              cols << Arrow::Int32Array.from_values([DEFAULT_DATABASE_OID], pool: pool)
+              cols << Arrow::Utf8ViewArray.from_values([db_name], pool: pool)
+              cols << Arrow::Int32Array.from_values([DEFAULT_OWNER_OID], pool: pool)
+              Arrow::RecordBatch.new(SCHEMA, cols)
             rescue ex
               cols.each(&.release)
               raise ex
@@ -1538,90 +1539,90 @@ module Querious
             "pg_am"        => PgAmTable.new.as(TableProvider),
             "pg_roles"     => PgRolesTable.new(@owner).as(TableProvider),
             "pg_collation" => PgCollationTable.new.as(TableProvider),
-            "pg_attrdef"   => EmptyCatalogTable.new("pg_catalog.pg_attrdef", Columnar::Schema.new([
-              Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("adrelid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("adnum", Columnar::DataType.int16, nullable: false),
-              Columnar::Field.new("adbin", Columnar::DataType.utf8_view, nullable: true),
+            "pg_attrdef"   => EmptyCatalogTable.new("pg_catalog.pg_attrdef", Arrow::Schema.new([
+              Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("adrelid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("adnum", Arrow::DataType.int16, nullable: false),
+              Arrow::Field.new("adbin", Arrow::DataType.utf8_view, nullable: true),
             ])).as(TableProvider),
-            "pg_index" => EmptyCatalogTable.new("pg_catalog.pg_index", Columnar::Schema.new([
-              Columnar::Field.new("indexrelid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("indrelid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("indnatts", Columnar::DataType.int16, nullable: false),
-              Columnar::Field.new("indisunique", Columnar::DataType.boolean, nullable: false),
-              Columnar::Field.new("indisprimary", Columnar::DataType.boolean, nullable: false),
-              Columnar::Field.new("indisvalid", Columnar::DataType.boolean, nullable: false),
-              Columnar::Field.new("indisclustered", Columnar::DataType.boolean, nullable: false),
-              Columnar::Field.new("indisreplident", Columnar::DataType.boolean, nullable: false),
-              Columnar::Field.new("indoption", Columnar::DataType.utf8_view, nullable: true),
+            "pg_index" => EmptyCatalogTable.new("pg_catalog.pg_index", Arrow::Schema.new([
+              Arrow::Field.new("indexrelid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("indrelid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("indnatts", Arrow::DataType.int16, nullable: false),
+              Arrow::Field.new("indisunique", Arrow::DataType.boolean, nullable: false),
+              Arrow::Field.new("indisprimary", Arrow::DataType.boolean, nullable: false),
+              Arrow::Field.new("indisvalid", Arrow::DataType.boolean, nullable: false),
+              Arrow::Field.new("indisclustered", Arrow::DataType.boolean, nullable: false),
+              Arrow::Field.new("indisreplident", Arrow::DataType.boolean, nullable: false),
+              Arrow::Field.new("indoption", Arrow::DataType.utf8_view, nullable: true),
             ])).as(TableProvider),
-            "pg_constraint" => EmptyCatalogTable.new("pg_catalog.pg_constraint", Columnar::Schema.new([
-              Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("conname", Columnar::DataType.utf8_view, nullable: false),
-              Columnar::Field.new("connamespace", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("contype", Columnar::DataType.utf8_view, nullable: false),
-              Columnar::Field.new("conrelid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("confrelid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("conindid", Columnar::DataType.int32, nullable: false),
+            "pg_constraint" => EmptyCatalogTable.new("pg_catalog.pg_constraint", Arrow::Schema.new([
+              Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("conname", Arrow::DataType.utf8_view, nullable: false),
+              Arrow::Field.new("connamespace", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("contype", Arrow::DataType.utf8_view, nullable: false),
+              Arrow::Field.new("conrelid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("confrelid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("conindid", Arrow::DataType.int32, nullable: false),
             ])).as(TableProvider),
-            "pg_inherits" => EmptyCatalogTable.new("pg_catalog.pg_inherits", Columnar::Schema.new([
-              Columnar::Field.new("inhrelid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("inhparent", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("inhseqno", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("inhdetachpending", Columnar::DataType.boolean, nullable: false),
+            "pg_inherits" => EmptyCatalogTable.new("pg_catalog.pg_inherits", Arrow::Schema.new([
+              Arrow::Field.new("inhrelid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("inhparent", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("inhseqno", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("inhdetachpending", Arrow::DataType.boolean, nullable: false),
             ])).as(TableProvider),
-            "pg_trigger" => EmptyCatalogTable.new("pg_catalog.pg_trigger", Columnar::Schema.new([
-              Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("tgrelid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("tgname", Columnar::DataType.utf8_view, nullable: false),
-              Columnar::Field.new("tgisinternal", Columnar::DataType.boolean, nullable: false),
-              Columnar::Field.new("tgenabled", Columnar::DataType.utf8_view, nullable: false),
+            "pg_trigger" => EmptyCatalogTable.new("pg_catalog.pg_trigger", Arrow::Schema.new([
+              Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("tgrelid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("tgname", Arrow::DataType.utf8_view, nullable: false),
+              Arrow::Field.new("tgisinternal", Arrow::DataType.boolean, nullable: false),
+              Arrow::Field.new("tgenabled", Arrow::DataType.utf8_view, nullable: false),
             ])).as(TableProvider),
-            "pg_policy" => EmptyCatalogTable.new("pg_catalog.pg_policy", Columnar::Schema.new([
-              Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("polname", Columnar::DataType.utf8_view, nullable: false),
-              Columnar::Field.new("polrelid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("polcmd", Columnar::DataType.utf8_view, nullable: false),
-              Columnar::Field.new("polpermissive", Columnar::DataType.boolean, nullable: false),
-              Columnar::Field.new("polroles", Columnar::DataType.utf8_view, nullable: true),
-              Columnar::Field.new("polqual", Columnar::DataType.utf8_view, nullable: true),
-              Columnar::Field.new("polwithcheck", Columnar::DataType.utf8_view, nullable: true),
+            "pg_policy" => EmptyCatalogTable.new("pg_catalog.pg_policy", Arrow::Schema.new([
+              Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("polname", Arrow::DataType.utf8_view, nullable: false),
+              Arrow::Field.new("polrelid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("polcmd", Arrow::DataType.utf8_view, nullable: false),
+              Arrow::Field.new("polpermissive", Arrow::DataType.boolean, nullable: false),
+              Arrow::Field.new("polroles", Arrow::DataType.utf8_view, nullable: true),
+              Arrow::Field.new("polqual", Arrow::DataType.utf8_view, nullable: true),
+              Arrow::Field.new("polwithcheck", Arrow::DataType.utf8_view, nullable: true),
             ])).as(TableProvider),
-            "pg_rewrite" => EmptyCatalogTable.new("pg_catalog.pg_rewrite", Columnar::Schema.new([
-              Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("rulename", Columnar::DataType.utf8_view, nullable: false),
-              Columnar::Field.new("ev_class", Columnar::DataType.int32, nullable: false),
+            "pg_rewrite" => EmptyCatalogTable.new("pg_catalog.pg_rewrite", Arrow::Schema.new([
+              Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("rulename", Arrow::DataType.utf8_view, nullable: false),
+              Arrow::Field.new("ev_class", Arrow::DataType.int32, nullable: false),
             ])).as(TableProvider),
-            "pg_description" => EmptyCatalogTable.new("pg_catalog.pg_description", Columnar::Schema.new([
-              Columnar::Field.new("objoid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("classoid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("objsubid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("description", Columnar::DataType.utf8_view, nullable: true),
+            "pg_description" => EmptyCatalogTable.new("pg_catalog.pg_description", Arrow::Schema.new([
+              Arrow::Field.new("objoid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("classoid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("objsubid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("description", Arrow::DataType.utf8_view, nullable: true),
             ])).as(TableProvider),
-            "pg_statistic_ext" => EmptyCatalogTable.new("pg_catalog.pg_statistic_ext", Columnar::Schema.new([
-              Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("stxrelid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("stxnamespace", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("stxname", Columnar::DataType.utf8_view, nullable: false),
-              Columnar::Field.new("stxkind", Columnar::DataType.utf8_view, nullable: true),
-              Columnar::Field.new("stxstattarget", Columnar::DataType.int32, nullable: false),
+            "pg_statistic_ext" => EmptyCatalogTable.new("pg_catalog.pg_statistic_ext", Arrow::Schema.new([
+              Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("stxrelid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("stxnamespace", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("stxname", Arrow::DataType.utf8_view, nullable: false),
+              Arrow::Field.new("stxkind", Arrow::DataType.utf8_view, nullable: true),
+              Arrow::Field.new("stxstattarget", Arrow::DataType.int32, nullable: false),
             ])).as(TableProvider),
-            "pg_publication" => EmptyCatalogTable.new("pg_catalog.pg_publication", Columnar::Schema.new([
-              Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("pubname", Columnar::DataType.utf8_view, nullable: false),
-              Columnar::Field.new("puballtables", Columnar::DataType.boolean, nullable: false),
+            "pg_publication" => EmptyCatalogTable.new("pg_catalog.pg_publication", Arrow::Schema.new([
+              Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("pubname", Arrow::DataType.utf8_view, nullable: false),
+              Arrow::Field.new("puballtables", Arrow::DataType.boolean, nullable: false),
             ])).as(TableProvider),
-            "pg_publication_rel" => EmptyCatalogTable.new("pg_catalog.pg_publication_rel", Columnar::Schema.new([
-              Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("prpubid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("prrelid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("prqual", Columnar::DataType.utf8_view, nullable: true),
-              Columnar::Field.new("prattrs", Columnar::DataType.utf8_view, nullable: true),
+            "pg_publication_rel" => EmptyCatalogTable.new("pg_catalog.pg_publication_rel", Arrow::Schema.new([
+              Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("prpubid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("prrelid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("prqual", Arrow::DataType.utf8_view, nullable: true),
+              Arrow::Field.new("prattrs", Arrow::DataType.utf8_view, nullable: true),
             ])).as(TableProvider),
-            "pg_publication_namespace" => EmptyCatalogTable.new("pg_catalog.pg_publication_namespace", Columnar::Schema.new([
-              Columnar::Field.new("oid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("pnpubid", Columnar::DataType.int32, nullable: false),
-              Columnar::Field.new("pnnspid", Columnar::DataType.int32, nullable: false),
+            "pg_publication_namespace" => EmptyCatalogTable.new("pg_catalog.pg_publication_namespace", Arrow::Schema.new([
+              Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("pnpubid", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("pnnspid", Arrow::DataType.int32, nullable: false),
             ])).as(TableProvider),
           }
         end

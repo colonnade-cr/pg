@@ -1,21 +1,21 @@
 require "./spec_helper"
 
-private def build_pg_test_session(pool : Querious::Columnar::MemoryPool, ctx : Fiber::ExecutionContext = Fiber::ExecutionContext.default)
+private def build_pg_test_session(pool : Arrow::MemoryPool, ctx : Fiber::ExecutionContext = Fiber::ExecutionContext.default)
   session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
 
-  items_schema = Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-    Querious::Columnar::Field.new("price", Querious::Columnar::DataType.float64, nullable: true),
-    Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: true),
-    Querious::Columnar::Field.new("active", Querious::Columnar::DataType.boolean, nullable: true),
+  items_schema = Arrow::Schema.new([
+    Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+    Arrow::Field.new("price", Arrow::DataType.float64, nullable: true),
+    Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: true),
+    Arrow::Field.new("active", Arrow::DataType.boolean, nullable: true),
   ])
 
-  batch = Querious::Columnar::RecordBatch.new(items_schema, [
-    Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64, 5_i64], pool: pool),
-    Querious::Columnar::Float64Array.from_nullable([10.5, 50.0, nil, 30.0, 25.0], pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_nullable(["east", "west", "east", "east", nil], pool: pool),
-    Querious::Columnar::BooleanArray.from_nullable([true, false, true, nil, false], pool: pool),
-  ] of Querious::Columnar::ColumnArray)
+  batch = Arrow::RecordBatch.new(items_schema, [
+    Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64, 5_i64], pool: pool),
+    Arrow::Float64Array.from_nullable([10.5, 50.0, nil, 30.0, 25.0], pool: pool),
+    Arrow::Utf8ViewArray.from_nullable(["east", "west", "east", "east", nil], pool: pool),
+    Arrow::BooleanArray.from_nullable([true, false, true, nil, false], pool: pool),
+  ] of Arrow::ColumnArray)
 
   table = session.register_batches("items", items_schema, [batch])
   {session, table}
@@ -398,23 +398,23 @@ describe "Querious PostgreSQL Wire Protocol v3 Server & Client (Querious::PG)" d
   it "formats temporal, narrower numeric, and constant columns with accurate Postgres OIDs and accepts CancelRequest cleanly" do
     with_checked_pool do |pool|
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("i32", Querious::Columnar::DataType.int32, nullable: false),
-        Querious::Columnar::Field.new("f32", Querious::Columnar::DataType.float32, nullable: false),
-        Querious::Columnar::Field.new("dt", Querious::Columnar::DataType.date32, nullable: false),
-        Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Second), nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("i32", Arrow::DataType.int32, nullable: false),
+        Arrow::Field.new("f32", Arrow::DataType.float32, nullable: false),
+        Arrow::Field.new("dt", Arrow::DataType.date32, nullable: false),
+        Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Second), nullable: false),
       ])
 
       # 2026-01-15 = 20468 days since 1970-01-01; 2026-01-15 12:30:45 UTC = 1768480245
       day_val = (Time.utc(2026, 1, 15) - Time.unix(0)).total_days.to_i32
       ts_val = Time.utc(2026, 1, 15, 12, 30, 45).to_unix
 
-      batch = Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Int32Array.from_values([7_i32], pool: pool),
-        Querious::Columnar::Float32Array.from_values([2.5_f32], pool: pool),
-        Querious::Columnar::Int32Array.from_values([day_val], pool: pool, data_type: Querious::Columnar::DataType.date32),
-        Querious::Columnar::Int64Array.from_values([ts_val], pool: pool, data_type: Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Second)),
-      ] of Querious::Columnar::ColumnArray)
+      batch = Arrow::RecordBatch.new(schema, [
+        Arrow::Int32Array.from_values([7_i32], pool: pool),
+        Arrow::Float32Array.from_values([2.5_f32], pool: pool),
+        Arrow::Int32Array.from_values([day_val], pool: pool, data_type: Arrow::DataType.date32),
+        Arrow::Int64Array.from_values([ts_val], pool: pool, data_type: Arrow::DataType.timestamp(Arrow::TimeUnit::Second)),
+      ] of Arrow::ColumnArray)
 
       table = session.register_batches("events", schema, [batch])
       server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
@@ -474,31 +474,31 @@ describe "Querious PostgreSQL Wire Protocol v3 Server & Client (Querious::PG)" d
     with_checked_pool do |pool|
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
 
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("i64", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("f64", Querious::Columnar::DataType.float64, nullable: false),
-        Querious::Columnar::Field.new("flag", Querious::Columnar::DataType.boolean, nullable: false),
-        Querious::Columnar::Field.new("sev", Querious::Columnar::DataType.uint8, nullable: false),
-        Querious::Columnar::Field.new("dt", Querious::Columnar::DataType.date32, nullable: false),
-        Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond), nullable: false),
-        Querious::Columnar::Field.new("txt", Querious::Columnar::DataType.utf8_view, nullable: true),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("i64", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("f64", Arrow::DataType.float64, nullable: false),
+        Arrow::Field.new("flag", Arrow::DataType.boolean, nullable: false),
+        Arrow::Field.new("sev", Arrow::DataType.uint8, nullable: false),
+        Arrow::Field.new("dt", Arrow::DataType.date32, nullable: false),
+        Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond), nullable: false),
+        Arrow::Field.new("txt", Arrow::DataType.utf8_view, nullable: true),
       ])
 
       ts_ns = Time.utc(2026, 1, 15, 12, 30, 45).to_unix_ns.to_i64
       date_days = (Time.utc(2026, 1, 15).to_unix // 86_400_i64).to_i32
 
-      null_txt_builder = Querious::Columnar::Utf8ViewArrayBuilder.new(1, pool: pool)
+      null_txt_builder = Arrow::Utf8ViewArrayBuilder.new(1, pool: pool)
       null_txt_builder.append_null
       cols = [
-        Querious::Columnar::Int64Array.from_values([42_i64], pool: pool),
-        Querious::Columnar::Float64Array.from_values([3.5_f64], pool: pool),
-        Querious::Columnar::BooleanArray.from_values([true], pool: pool),
-        Querious::Columnar::UInt8Array.from_values([17_u8], pool: pool),
-        Querious::Columnar::Int32Array.from_values([date_days], pool: pool, data_type: Querious::Columnar::DataType.date32),
-        Querious::Columnar::Int64Array.from_values([ts_ns], pool: pool, data_type: Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond)),
+        Arrow::Int64Array.from_values([42_i64], pool: pool),
+        Arrow::Float64Array.from_values([3.5_f64], pool: pool),
+        Arrow::BooleanArray.from_values([true], pool: pool),
+        Arrow::UInt8Array.from_values([17_u8], pool: pool),
+        Arrow::Int32Array.from_values([date_days], pool: pool, data_type: Arrow::DataType.date32),
+        Arrow::Int64Array.from_values([ts_ns], pool: pool, data_type: Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond)),
         null_txt_builder.finish,
-      ] of Querious::Columnar::ColumnArray
-      batch = Querious::Columnar::RecordBatch.new(schema, cols)
+      ] of Arrow::ColumnArray
+      batch = Arrow::RecordBatch.new(schema, cols)
       table = Querious::MemoryTable.new(schema, [batch])
       session.register_table("bin_events", table)
 

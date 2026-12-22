@@ -33,18 +33,18 @@ end
 describe "Hardened Querious::PG::Server (TLS, AuthProvider, TenantContext, Quotas & Timeout)" do
   it "upgrades SSLRequest to TLS, enforces require_ssl, authenticates via AuthProvider (API key & JWT), exposes TenantContext, and enforces quotas & metering" do
     with_pg_temp_tls_cert do |server_ctx, client_ctx|
-      pool = Querious::Columnar::MemoryPool.new
+      pool = Arrow::MemoryPool.new
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("k", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
       ])
-      batch = Querious::Columnar::RecordBatch.new(
+      batch = Arrow::RecordBatch.new(
         schema,
         [
-          Querious::Columnar::Utf8ViewArray.from_values(["a", "b"], pool: pool),
-          Querious::Columnar::Int64Array.from_values([10_i64, 20_i64], pool: pool),
-        ] of Querious::Columnar::ColumnArray
+          Arrow::Utf8ViewArray.from_values(["a", "b"], pool: pool),
+          Arrow::Int64Array.from_values([10_i64, 20_i64], pool: pool),
+        ] of Arrow::ColumnArray
       )
       tbl = session.register_batches("kv", schema, [batch])
 
@@ -184,36 +184,36 @@ describe "Hardened Querious::PG::Server (TLS, AuthProvider, TenantContext, Quota
   end
 
   it "routes PG queries through tenant-scoped session_provider, distributed query_executor, and enforces quota_enforcer query budgets" do
-    pool = Querious::Columnar::MemoryPool.new
+    pool = Arrow::MemoryPool.new
     default_session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
     acme_session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
     beta_session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
 
-    schema = Querious::Columnar::Schema.new([
-      Querious::Columnar::Field.new("tenant", Querious::Columnar::DataType.utf8_view, nullable: false),
-      Querious::Columnar::Field.new("val", Querious::Columnar::DataType.int64, nullable: false),
+    schema = Arrow::Schema.new([
+      Arrow::Field.new("tenant", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("val", Arrow::DataType.int64, nullable: false),
     ])
 
-    acme_batch = Querious::Columnar::RecordBatch.new(
+    acme_batch = Arrow::RecordBatch.new(
       schema,
       [
-        Querious::Columnar::Utf8ViewArray.from_values(["acme", "acme"], pool: pool),
-        Querious::Columnar::Int64Array.from_values([10_i64, 20_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray
+        Arrow::Utf8ViewArray.from_values(["acme", "acme"], pool: pool),
+        Arrow::Int64Array.from_values([10_i64, 20_i64], pool: pool),
+      ] of Arrow::ColumnArray
     )
-    beta_batch = Querious::Columnar::RecordBatch.new(
+    beta_batch = Arrow::RecordBatch.new(
       schema,
       [
-        Querious::Columnar::Utf8ViewArray.from_values(["beta"], pool: pool),
-        Querious::Columnar::Int64Array.from_values([999_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray
+        Arrow::Utf8ViewArray.from_values(["beta"], pool: pool),
+        Arrow::Int64Array.from_values([999_i64], pool: pool),
+      ] of Arrow::ColumnArray
     )
-    acme_big_batch = Querious::Columnar::RecordBatch.new(
+    acme_big_batch = Arrow::RecordBatch.new(
       schema,
       [
-        Querious::Columnar::Utf8ViewArray.from_values(Array(String).new(1_000, "acme"), pool: pool),
-        Querious::Columnar::Int64Array.from_values(Array(Int64).new(1_000) { |i| i.to_i64 }, pool: pool),
-      ] of Querious::Columnar::ColumnArray
+        Arrow::Utf8ViewArray.from_values(Array(String).new(1_000, "acme"), pool: pool),
+        Arrow::Int64Array.from_values(Array(Int64).new(1_000) { |i| i.to_i64 }, pool: pool),
+      ] of Arrow::ColumnArray
     )
 
     acme_tbl = acme_session.register_batches("events", schema, [acme_batch])

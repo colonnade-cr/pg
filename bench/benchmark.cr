@@ -94,29 +94,29 @@ module PgBench
     json_mode = ARGV.includes?("--json")
     results = [] of BenchResult
 
-    pool = Querious::Columnar::MemoryPool.new
+    pool = Arrow::MemoryPool.new
     session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
 
-    schema = Querious::Columnar::Schema.new([
-      Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-      Querious::Columnar::Field.new("price", Querious::Columnar::DataType.float64, nullable: false),
-      Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-      Querious::Columnar::Field.new("active", Querious::Columnar::DataType.boolean, nullable: false),
+    schema = Arrow::Schema.new([
+      Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("price", Arrow::DataType.float64, nullable: false),
+      Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("active", Arrow::DataType.boolean, nullable: false),
     ])
 
     regions = ["us-east", "us-west", "eu-west", "ap-south"]
     row_count = 10_000
-    batch = Querious::Columnar::RecordBatch.new(schema, [
-      Querious::Columnar::Int64Array.from_values(Array(Int64).new(row_count) { |i| i.to_i64 }, pool: pool),
-      Querious::Columnar::Float64Array.from_values(Array(Float64).new(row_count) { |i| (i % 500) * 1.5 + 1.0 }, pool: pool),
-      Querious::Columnar::Utf8ViewArray.from_values(Array(String).new(row_count) { |i| regions[i & 3] }, pool: pool),
-      Querious::Columnar::BooleanArray.from_values(Array(Bool).new(row_count) { |i| (i & 1) == 0 }, pool: pool),
-    ] of Querious::Columnar::ColumnArray)
+    batch = Arrow::RecordBatch.new(schema, [
+      Arrow::Int64Array.from_values(Array(Int64).new(row_count) { |i| i.to_i64 }, pool: pool),
+      Arrow::Float64Array.from_values(Array(Float64).new(row_count) { |i| (i % 500) * 1.5 + 1.0 }, pool: pool),
+      Arrow::Utf8ViewArray.from_values(Array(String).new(row_count) { |i| regions[i & 3] }, pool: pool),
+      Arrow::BooleanArray.from_values(Array(Bool).new(row_count) { |i| (i & 1) == 0 }, pool: pool),
+    ] of Arrow::ColumnArray)
 
     tables = [] of Querious::MemoryTable
     tables << session.register_batches("items", schema, [batch])
     5.times do |idx|
-      tables << session.register_batches("metrics_#{idx}", schema, [] of Querious::Columnar::RecordBatch)
+      tables << session.register_batches("metrics_#{idx}", schema, [] of Arrow::RecordBatch)
     end
 
     server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
