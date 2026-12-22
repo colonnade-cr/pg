@@ -1,36 +1,58 @@
-require "openssl"
-require "socket"
-require "random/secure"
-require "set"
+require "pgwire"
 require "sync"
 require "querious-engine"
 require "querious-metrics"
 
+struct ::PgWire::FieldDescription
+  def self.from_schema(
+    schema : Arrow::Schema,
+    result_formats : Array(Int16) | Array(::PgWire::FormatCode) | Nil = nil,
+  ) : Array(::PgWire::FieldDescription)
+    Array(::PgWire::FieldDescription).new(schema.size) do |idx|
+      field = schema[idx]
+      oid = Querious::PG.type_oid(field.data_type)
+      fmt = Querious::PG::Wire.resolve_format_code(result_formats, idx)
+      new(
+        name: field.name,
+        type_oid: oid,
+        attr_num: (idx + 1).to_i16,
+        table_oid: 0_i32,
+        type_size: ::PgWire.oid_size(oid),
+        type_modifier: -1_i32,
+        format_code: fmt,
+      )
+    end
+  end
+end
+
 module Querious
   module PG
-    # PostgreSQL wire protocol v3.0 startup / request codes.
-    PROTOCOL_VERSION_3  =    196_608_i32 # (3 << 16) | 0
-    SSL_REQUEST_CODE    = 80_877_103_i32
-    CANCEL_REQUEST_CODE = 80_877_102_i32
+    # PostgreSQL wire protocol v3.0 startup / request codes (delegated to `PgWire`).
+    PROTOCOL_VERSION_3  = ::PgWire::PROTOCOL_VERSION_3
+    SSL_REQUEST_CODE    = ::PgWire::SSL_REQUEST_CODE
+    CANCEL_REQUEST_CODE = ::PgWire::CANCEL_REQUEST_CODE
 
-    # Standard PostgreSQL type OIDs.
-    OID_UNKNOWN     =    0_i32
-    OID_BOOL        =   16_i32
-    OID_BYTEA       =   17_i32
-    OID_INT8        =   20_i32
-    OID_INT2        =   21_i32
-    OID_INT4        =   23_i32
-    OID_TEXT        =   25_i32
-    OID_FLOAT4      =  700_i32
-    OID_FLOAT8      =  701_i32
-    OID_DATE        = 1082_i32
-    OID_TIMESTAMP   = 1114_i32
-    OID_TIMESTAMPTZ = 1184_i32
-    OID_NUMERIC     = 1700_i32
+    # Standard PostgreSQL type OIDs (delegated to `PgWire`).
+    OID_UNKNOWN     = ::PgWire::OID_UNKNOWN
+    OID_BOOL        = ::PgWire::OID_BOOL
+    OID_BYTEA       = ::PgWire::OID_BYTEA
+    OID_INT8        = ::PgWire::OID_INT8
+    OID_INT2        = ::PgWire::OID_INT2
+    OID_INT4        = ::PgWire::OID_INT4
+    OID_TEXT        = ::PgWire::OID_TEXT
+    OID_FLOAT4      = ::PgWire::OID_FLOAT4
+    OID_FLOAT8      = ::PgWire::OID_FLOAT8
+    OID_DATE        = ::PgWire::OID_DATE
+    OID_TIMESTAMP   = ::PgWire::OID_TIMESTAMP
+    OID_TIMESTAMPTZ = ::PgWire::OID_TIMESTAMPTZ
+    OID_NUMERIC     = ::PgWire::OID_NUMERIC
 
-    # Authentication message sub-codes.
-    AUTH_OK                 = 0_i32
-    AUTH_CLEARTEXT_PASSWORD = 3_i32
+    # Authentication message sub-codes (delegated to `PgWire`).
+    AUTH_OK                 = ::PgWire::AUTH_OK
+    AUTH_CLEARTEXT_PASSWORD = ::PgWire::AUTH_CLEARTEXT_PASSWORD
+
+    # Column description alias backed directly by `::PgWire::FieldDescription`.
+    alias FieldDescription = ::PgWire::FieldDescription
 
     # Maps a Querious `Arrow::DataType` to its PostgreSQL wire type OID.
     def self.type_oid(data_type : Arrow::DataType) : Int32
@@ -64,16 +86,7 @@ module Querious
 
     # Maps a PostgreSQL type OID to its fixed `typlen` (`-1` for variable-length).
     def self.oid_size(oid : Int32) : Int16
-      case oid
-      when OID_BOOL then 1_i16
-      when OID_INT2 then 2_i16
-      when OID_INT4, OID_FLOAT4, OID_DATE
-        4_i16
-      when OID_INT8, OID_FLOAT8, OID_TIMESTAMP, OID_TIMESTAMPTZ
-        8_i16
-      else
-        -1_i16
-      end
+      ::PgWire.oid_size(oid)
     end
 
     # Maps a Querious `Arrow::DataType` to its PostgreSQL `typlen`.
@@ -92,229 +105,96 @@ module Querious
       end
     end
 
-    # Single column entry inside a PostgreSQL `RowDescription` (`'T'`) message.
-    struct FieldDescription
-      getter name : String
-      getter table_oid : Int32
-      getter attr_num : Int16
-      getter type_oid : Int32
-      getter type_size : Int16
-      getter type_modifier : Int32
-      getter format_code : Int16
-
-      def initialize(
-        @name : String,
-        @type_oid : Int32,
-        @attr_num : Int16 = 0_i16,
-        @table_oid : Int32 = 0_i32,
-        type_size : Int16? = nil,
-        @type_modifier : Int32 = -1_i32,
-        @format_code : Int16 = 0_i16,
-      )
-        @type_size = type_size || PG.oid_size(@type_oid)
-      end
-
-      def self.from_schema(schema : Arrow::Schema, result_formats : Array(Int16)? = nil) : Array(FieldDescription)
-        Array(FieldDescription).new(schema.size) do |idx|
-          field = schema[idx]
-          oid = PG.type_oid(field.data_type)
-          fmt = Wire.resolve_format_code(result_formats, idx)
-          new(
-            name: field.name,
-            type_oid: oid,
-            attr_num: (idx + 1).to_i16,
-            table_oid: 0_i32,
-            type_size: PG.oid_size(oid),
-            type_modifier: -1_i32,
-            format_code: fmt
-          )
-        end
-      end
-    end
-
-    # Low-level PostgreSQL Wire Protocol v3 big-endian framing & encoding helpers.
+    # Thin compatibility facade over `::PgWire::Codec` plus zero-allocation
+    # `Arrow::RecordBatch` -> PostgreSQL `DataRow` streaming encoders.
     module Wire
       extend self
 
+      MAX_MESSAGE_BYTES    = ::PgWire::Codec::MAX_MESSAGE_BYTES
+      PG_EPOCH_UNIX_DAYS   = ::PgWire::PG_EPOCH_UNIX_DAYS
+      PG_EPOCH_UNIX_MICROS = ::PgWire::PG_EPOCH_UNIX_MICROS
+      NULL_CELL_BYTES      = ::PgWire::Codec::NULL_CELL_BYTES
+      BOOL_TRUE_BYTES      = StaticArray[0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 't'.ord.to_u8]
+      BOOL_FALSE_BYTES     = StaticArray[0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 'f'.ord.to_u8]
+      ZERO_LEN_BYTES       = StaticArray[0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8]
+
       def read_cstring(io : IO) : String
-        buf = IO::Memory.new
-        loop do
-          b = io.read_byte
-          raise IO::EOFError.new("Unexpected EOF while reading C-string") unless b
-          break if b == 0_u8
-          buf.write_byte(b)
-        end
-        buf.to_s
+        ::PgWire::Codec.read_cstring(io)
       end
 
       def write_cstring(io : IO, value : String) : Nil
-        io.write(value.to_slice)
-        io.write_byte(0_u8)
+        ::PgWire::Codec.write_cstring(io, value)
       end
 
-      # Reads an untyped startup/SSL/cancel packet: `[len: Int32][code: Int32][body]`.
-      # Returns `nil` on clean EOF before the first byte.
       def read_startup_packet(io : IO) : {Int32, Bytes}?
-        len_buf = uninitialized UInt8[4]
-        filled = 0
-        while filled < 4
-          n = io.read(len_buf.to_slice[filled..])
-          return nil if n == 0 && filled == 0
-          raise IO::EOFError.new("Truncated PostgreSQL startup packet") if n == 0
-          filled += n
-        end
-
-        total_len = IO::ByteFormat::BigEndian.decode(Int32, len_buf.to_slice)
-        if total_len < 8 || total_len > 65_536
-          raise Error.new("Invalid PostgreSQL startup packet length: #{total_len}")
-        end
-
-        code = io.read_bytes(Int32, IO::ByteFormat::BigEndian)
-        body_len = total_len - 8
-        payload = Bytes.new(body_len)
-        io.read_fully(payload) if body_len > 0
-        {code, payload}
+        ::PgWire::Codec.read_startup_packet(io)
       end
 
-      # Parses null-terminated `key\0value\0...\0` startup parameters.
       def parse_startup_params(payload : Bytes) : Hash(String, String)
-        params = {} of String => String
-        reader = IO::Memory.new(payload, writable: false)
-        while reader.pos < payload.size
-          key = read_cstring(reader)
-          break if key.empty?
-          break if reader.pos >= payload.size
-          val = read_cstring(reader)
-          params[key] = val
-        end
-        params
+        ::PgWire::Codec.parse_startup_params(payload)
       end
 
-      MAX_MESSAGE_BYTES = 64 * 1024 * 1024
-
-      # Reads a typed message `[type: UInt8][len: Int32][payload]`.
-      # Returns `nil` on clean EOF before the type byte.
       def read_typed_message(io : IO, max_message_bytes : Int32 = MAX_MESSAGE_BYTES) : {Char, Bytes}?
-        hdr = uninitialized UInt8[5]
-        filled = 0
-        while filled < 5
-          n = io.read(hdr.to_slice[filled..])
-          return nil if n == 0 && filled == 0
-          raise IO::EOFError.new("Unexpected EOF while reading PostgreSQL message header") if n == 0
-          filled += n
-        end
-        len = IO::ByteFormat::BigEndian.decode(Int32, hdr.to_slice[1, 4])
-        if len < 4 || len > max_message_bytes
-          raise Error.new("Invalid PostgreSQL message length: #{len}")
-        end
-        body_len = len - 4
-        if io.is_a?(IO::Memory) && body_len > io.bytesize - io.pos
-          raise IO::EOFError.new("PostgreSQL message length #{body_len} exceeds remaining buffer (#{io.bytesize - io.pos})")
-        end
-        payload = body_len > 0 ? Bytes.new(body_len) : Bytes.empty
-        io.read_fully(payload) if body_len > 0
-        {hdr[0].chr, payload}
+        ::PgWire::Codec.read_message(io, max_message_bytes)
       end
 
-      # Reads a typed message reusing `scratch` to avoid per-message `Bytes` allocations.
-      # Returns `{type_char, payload_slice, scratch_buf}` or `nil` on clean EOF.
       def read_typed_message_into(io : IO, scratch : Bytes, max_message_bytes : Int32 = MAX_MESSAGE_BYTES) : {Char, Bytes, Bytes}?
-        hdr = uninitialized UInt8[5]
-        filled = 0
-        while filled < 5
-          n = io.read(hdr.to_slice[filled..])
-          return nil if n == 0 && filled == 0
-          raise IO::EOFError.new("Unexpected EOF while reading PostgreSQL message header") if n == 0
-          filled += n
-        end
-        len = IO::ByteFormat::BigEndian.decode(Int32, hdr.to_slice[1, 4])
-        if len < 4 || len > max_message_bytes
-          raise Error.new("Invalid PostgreSQL message length: #{len}")
-        end
-        body_len = len - 4
-        if body_len == 0
-          return {hdr[0].chr, Bytes.empty, scratch}
-        end
-        if io.is_a?(IO::Memory) && body_len > io.bytesize - io.pos
-          raise IO::EOFError.new("PostgreSQL message length #{body_len} exceeds remaining buffer (#{io.bytesize - io.pos})")
-        end
-        buf = scratch
-        if body_len > buf.size
-          doubled = Math.min(buf.size.to_i64 * 2_i64, max_message_bytes.to_i64).to_i32
-          new_cap = Math.max(body_len, doubled)
-          buf = Bytes.new(new_cap)
-        end
-        payload = buf[0, body_len]
-        io.read_fully(payload)
-        {hdr[0].chr, payload, buf}
+        ::PgWire::Codec.read_message_into(io, scratch, max_message_bytes)
       end
 
       def write_message(io : IO, type : Char, payload : Bytes = Bytes.empty) : Nil
-        hdr = uninitialized UInt8[5]
-        hdr[0] = type.ord.to_u8
-        IO::ByteFormat::BigEndian.encode((payload.size + 4).to_i32, hdr.to_slice[1, 4])
-        io.write(hdr.to_slice)
-        io.write(payload) unless payload.empty?
+        ::PgWire::Codec.write_message(io, type, payload)
       end
 
       def write_message(io : IO, type : Char, & : IO::Memory ->) : Nil
-        buf = IO::Memory.new
-        yield buf
-        write_message(io, type, buf.to_slice)
-      end
-
-      def write_auth_ok(io : IO) : Nil
-        write_message(io, 'R') do |buf|
-          buf.write_bytes(AUTH_OK, IO::ByteFormat::BigEndian)
-        end
-      end
-
-      def write_auth_cleartext_password(io : IO) : Nil
-        write_message(io, 'R') do |buf|
-          buf.write_bytes(AUTH_CLEARTEXT_PASSWORD, IO::ByteFormat::BigEndian)
-        end
-      end
-
-      def write_parameter_status(io : IO, name : String, value : String) : Nil
-        write_message(io, 'S') do |buf|
-          write_cstring(buf, name)
-          write_cstring(buf, value)
-        end
-      end
-
-      def write_backend_key_data(io : IO, pid : Int32, secret_key : Int32) : Nil
-        write_message(io, 'K') do |buf|
-          buf.write_bytes(pid, IO::ByteFormat::BigEndian)
-          buf.write_bytes(secret_key, IO::ByteFormat::BigEndian)
-        end
-      end
-
-      def write_ready_for_query(io : IO, status : Char = 'I') : Nil
-        msg = StaticArray['Z'.ord.to_u8, 0_u8, 0_u8, 0_u8, 5_u8, status.ord.to_u8]
-        io.write(msg.to_slice)
+        ::PgWire::Codec.write_message(io, type) { |buf| yield buf }
       end
 
       def write_row_description(io : IO, fields : Array(FieldDescription)) : Nil
-        write_message(io, 'T') do |buf|
-          buf.write_bytes(fields.size.to_i16, IO::ByteFormat::BigEndian)
-          fields.each do |f|
-            write_cstring(buf, f.name)
-            buf.write_bytes(f.table_oid, IO::ByteFormat::BigEndian)
-            buf.write_bytes(f.attr_num, IO::ByteFormat::BigEndian)
-            buf.write_bytes(f.type_oid, IO::ByteFormat::BigEndian)
-            buf.write_bytes(f.type_size, IO::ByteFormat::BigEndian)
-            buf.write_bytes(f.type_modifier, IO::ByteFormat::BigEndian)
-            buf.write_bytes(f.format_code, IO::ByteFormat::BigEndian)
-          end
-        end
+        ::PgWire::Codec.write_row_description(io, fields)
       end
 
-      def write_row_description(io : IO, schema : Arrow::Schema, result_formats : Array(Int16)? = nil) : Nil
-        write_row_description(io, FieldDescription.from_schema(schema, result_formats))
+      def write_row_description(
+        io : IO,
+        schema : Arrow::Schema,
+        result_formats : Array(Int16) | Array(::PgWire::FormatCode) | Nil = nil,
+      ) : Nil
+        ::PgWire::Codec.write_row_description(io, FieldDescription.from_schema(schema, result_formats))
       end
 
-      PG_EPOCH_UNIX_DAYS   =              10_957_i32
-      PG_EPOCH_UNIX_MICROS = 946_684_800_000_000_i64
+      def write_data_row_strings(io : IO, values : Array(String?)) : Nil
+        ::PgWire::Codec.write_data_row_strings(io, values)
+      end
+
+      def write_command_complete(io : IO, tag : String) : Nil
+        ::PgWire::Codec.write_command_complete(io, tag)
+      end
+
+      def write_error_response(
+        io : IO,
+        message : String,
+        sqlstate : String = "42000",
+        severity : String = "ERROR",
+      ) : Nil
+        ::PgWire::Codec.write_error_response(io, message, sqlstate, severity)
+      end
+
+      def parse_row_description(payload : Bytes) : Array(FieldDescription)
+        ::PgWire::Codec.parse_row_description(payload)
+      end
+
+      def parse_data_row(payload : Bytes) : Array(String?)
+        ::PgWire::Codec.parse_data_row_strings(payload)
+      end
+
+      def parse_parameter_description(payload : Bytes) : Array(Int32)
+        ::PgWire::Codec.parse_parameter_description(payload)
+      end
+
+      def parse_error_response(payload : Bytes) : QueryError
+        err = ::PgWire::Codec.parse_error_response(payload)
+        QueryError.new(err.severity, err.sqlstate, err.server_message)
+      end
 
       @[AlwaysInline]
       def resolve_format_code(result_formats : Array(Int16)?, col_idx : Int32) : Int16
@@ -324,19 +204,9 @@ module Querious
         col_idx < fmts.size ? fmts[col_idx] : 0_i16
       end
 
-      def write_data_row_strings(io : IO, values : Array(String?)) : Nil
-        write_message(io, 'D') do |buf|
-          buf.write_bytes(values.size.to_i16, IO::ByteFormat::BigEndian)
-          values.each do |val|
-            if val.nil?
-              buf.write_bytes(-1_i32, IO::ByteFormat::BigEndian)
-            else
-              slice = val.to_slice
-              buf.write_bytes(slice.size.to_i32, IO::ByteFormat::BigEndian)
-              buf.write(slice)
-            end
-          end
-        end
+      @[AlwaysInline]
+      def resolve_format_code(result_formats : Array(::PgWire::FormatCode)?, col_idx : Int32) : Int16
+        ::PgWire::Codec.resolve_format_code(result_formats, col_idx).value
       end
 
       # Column encoding kind hoisted once per batch to avoid per-cell union dispatch.
@@ -370,7 +240,7 @@ module Querious
 
       private def build_col_encoders(
         cols : Array(Arrow::ColumnArray),
-        result_formats : Array(Int16)?,
+        result_formats : Array(Int16) | Array(::PgWire::FormatCode) | Nil,
       ) : Array(ColEncoder)
         Array(ColEncoder).new(cols.size) do |col_idx|
           raw_col = cols[col_idx]
@@ -417,7 +287,6 @@ module Querious
 
       @[AlwaysInline]
       private def write_i64_text_cell(out_buf : IO::Memory, val : Int64) : Nil
-        # Format Int64 in base-10 directly into a 28-byte stack buffer (4-byte len prefix + up to 20 digits)
         tmp = uninitialized UInt8[28]
         pos = 28
         neg = val < 0
@@ -463,11 +332,6 @@ module Querious
         out_buf.write(tmp.to_slice[hdr_pos, digits_len + 4])
       end
 
-      NULL_CELL_BYTES  = StaticArray[0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8]
-      BOOL_TRUE_BYTES  = StaticArray[0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 't'.ord.to_u8]
-      BOOL_FALSE_BYTES = StaticArray[0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 'f'.ord.to_u8]
-      ZERO_LEN_BYTES   = StaticArray[0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8]
-
       @[AlwaysInline]
       private def write_encoded_row(
         out_buf : IO::Memory,
@@ -476,7 +340,6 @@ module Querious
         phys_row : Int32,
       ) : Nil
         msg_start = out_buf.pos
-        # Write 7-byte DataRow header: 'D', placeholder len(4), col_count(2)
         hdr = uninitialized UInt8[7]
         hdr[0] = 'D'.ord.to_u8
         hdr[1] = 0_u8
@@ -548,7 +411,7 @@ module Querious
             format_timestamp(arr.values_ptr[row], arr.data_type.time_unit, out_buf)
             cell_len = (out_buf.pos - cell_start).to_i32
             IO::ByteFormat::BigEndian.encode(cell_len, Slice.new(out_buf.buffer + len_pos, 4))
-          else # BinaryGeneric
+          else
             write_column_cell_binary(out_buf, cell_buf, col, row)
           end
         end
@@ -558,7 +421,7 @@ module Querious
       end
 
       # Batched zero-alloc encoder emitting up to `limit` logical rows from `batch`
-      # into `io` in large 60 KiB chunks via `out_buf`.
+      # into `io` in large ~56 KiB chunks via `out_buf`.
       def write_batch_data_rows(
         io : IO,
         batch : Arrow::RecordBatch,
@@ -566,7 +429,7 @@ module Querious
         limit : Int32,
         out_buf : IO::Memory,
         cell_buf : IO::Memory,
-        result_formats : Array(Int16)? = nil,
+        result_formats : Array(Int16) | Array(::PgWire::FormatCode) | Nil = nil,
       ) : Int32
         encoders = build_col_encoders(batch.columns, result_formats)
         out_buf.clear
@@ -614,7 +477,7 @@ module Querious
         phys_row : Int32,
         row_buf : IO::Memory,
         cell_buf : IO::Memory,
-        result_formats : Array(Int16)? = nil,
+        result_formats : Array(Int16) | Array(::PgWire::FormatCode) | Nil = nil,
       ) : Nil
         row_buf.clear
         cols = batch.columns
@@ -626,7 +489,7 @@ module Querious
             write_column_cell(row_buf, cell_buf, col, phys_row)
           end
         end
-        write_message(io, 'D', row_buf.to_slice)
+        ::PgWire::Codec.write_message(io, 'D', row_buf.to_slice)
       end
 
       private def write_column_cell_binary(
@@ -815,217 +678,21 @@ module Querious
           t.to_s(io, "%Y-%m-%d %H:%M:%S.%6N")
         end
       end
-
-      def write_command_complete(io : IO, tag : String) : Nil
-        write_message(io, 'C') { |buf| write_cstring(buf, tag) }
-      end
-
-      def write_empty_query_response(io : IO) : Nil
-        write_message(io, 'I')
-      end
-
-      def write_parse_complete(io : IO) : Nil
-        write_message(io, '1')
-      end
-
-      def write_bind_complete(io : IO) : Nil
-        write_message(io, '2')
-      end
-
-      def write_close_complete(io : IO) : Nil
-        write_message(io, '3')
-      end
-
-      def write_no_data(io : IO) : Nil
-        write_message(io, 'n')
-      end
-
-      def write_portal_suspended(io : IO) : Nil
-        write_message(io, 's')
-      end
-
-      def write_parameter_description(io : IO, param_oids : Array(Int32)) : Nil
-        write_message(io, 't') do |buf|
-          buf.write_bytes(param_oids.size.to_i16, IO::ByteFormat::BigEndian)
-          param_oids.each { |oid| buf.write_bytes(oid, IO::ByteFormat::BigEndian) }
-        end
-      end
-
-      def write_error_response(
-        io : IO,
-        message : String,
-        sqlstate : String = "42000",
-        severity : String = "ERROR",
-      ) : Nil
-        write_message(io, 'E') do |buf|
-          buf.write_byte('S'.ord.to_u8)
-          write_cstring(buf, severity)
-          buf.write_byte('V'.ord.to_u8)
-          write_cstring(buf, severity)
-          buf.write_byte('C'.ord.to_u8)
-          write_cstring(buf, sqlstate)
-          buf.write_byte('M'.ord.to_u8)
-          write_cstring(buf, message)
-          buf.write_byte(0_u8)
-        end
-      end
-
-      def parse_row_description(payload : Bytes) : Array(FieldDescription)
-        reader = IO::Memory.new(payload, writable: false)
-        count = reader.read_bytes(Int16, IO::ByteFormat::BigEndian).to_i32
-        if count < 0 || count * 19 > payload.size - reader.pos
-          raise Error.new("Invalid PostgreSQL RowDescription field count: #{count}")
-        end
-        Array(FieldDescription).new(count) do
-          name = read_cstring(reader)
-          table_oid = reader.read_bytes(Int32, IO::ByteFormat::BigEndian)
-          attr_num = reader.read_bytes(Int16, IO::ByteFormat::BigEndian)
-          type_oid = reader.read_bytes(Int32, IO::ByteFormat::BigEndian)
-          type_size = reader.read_bytes(Int16, IO::ByteFormat::BigEndian)
-          type_mod = reader.read_bytes(Int32, IO::ByteFormat::BigEndian)
-          fmt = reader.read_bytes(Int16, IO::ByteFormat::BigEndian)
-          FieldDescription.new(name, type_oid, attr_num, table_oid, type_size, type_mod, fmt)
-        end
-      end
-
-      def parse_data_row(payload : Bytes) : Array(String?)
-        ptr = payload.to_unsafe
-        total = payload.size
-        raise IO::EOFError.new("Truncated DataRow header") if total < 2
-        count = IO::ByteFormat::BigEndian.decode(Int16, Slice.new(ptr, 2)).to_i32
-        pos = 2
-        if count < 0 || count * 4 > total - pos
-          raise Error.new("Invalid PostgreSQL DataRow field count: #{count}")
-        end
-        Array(String?).new(count) do
-          raise IO::EOFError.new("Truncated DataRow field length") if pos + 4 > total
-          len = IO::ByteFormat::BigEndian.decode(Int32, Slice.new(ptr + pos, 4))
-          pos += 4
-          if len < 0
-            nil
-          elsif len == 0
-            ""
-          else
-            raise IO::EOFError.new("Truncated DataRow field payload") if len.to_i64 > (total - pos).to_i64
-            val = if len == 1
-                    b = ptr[pos]
-                    if b == 't'.ord.to_u8
-                      "t"
-                    elsif b == 'f'.ord.to_u8
-                      "f"
-                    else
-                      String.new(ptr + pos, 1)
-                    end
-                  else
-                    String.new(ptr + pos, len)
-                  end
-            pos += len
-            val
-          end
-        end
-      end
-
-      def parse_parameter_description(payload : Bytes) : Array(Int32)
-        reader = IO::Memory.new(payload, writable: false)
-        count = reader.read_bytes(Int16, IO::ByteFormat::BigEndian).to_i32
-        if count < 0 || count * 4 > payload.size - reader.pos
-          raise Error.new("Invalid PostgreSQL ParameterDescription count: #{count}")
-        end
-        Array(Int32).new(count) do
-          reader.read_bytes(Int32, IO::ByteFormat::BigEndian)
-        end
-      end
-
-      def parse_error_response(payload : Bytes) : QueryError
-        reader = IO::Memory.new(payload, writable: false)
-        severity = "ERROR"
-        sqlstate = "42000"
-        message = ""
-        loop do
-          code_byte = reader.read_byte
-          break unless code_byte
-          break if code_byte == 0_u8
-          val = read_cstring(reader)
-          case code_byte.chr
-          when 'S' then severity = val
-          when 'C' then sqlstate = val
-          when 'M' then message = val
-          end
-        end
-        QueryError.new(severity, sqlstate, message)
-      end
     end
 
-    # Lexical SQL helpers for statement splitting and `$1`, `$2`, ... parameter substitution.
+    # Lexical SQL helpers for `$1`, `$2`, ... parameter substitution.
     module SqlParams
       extend self
 
       INT_REGEX   = /\A[+-]?\d+\z/
       FLOAT_REGEX = /\A[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?\z|\A[+-]?\d+[eE][+-]?\d+\z/
 
-      # Splits a Simple Query string into individual statements on top-level `;`
-      # while respecting quoted strings, quoted identifiers, and comments.
       def split_statements(sql : String) : Array(String)
-        stmts = [] of String
-        start = 0
-        i = 0
-        len = sql.bytesize
-
-        while i < len
-          ch = sql.byte_at(i).chr
-          if ch == '\''
-            i = skip_quoted(sql, i, '\'')
-          elsif ch == '"'
-            i = skip_quoted(sql, i, '"')
-          elsif ch == '-' && i + 1 < len && sql.byte_at(i + 1) == '-'.ord
-            i = skip_line_comment(sql, i)
-          elsif ch == '/' && i + 1 < len && sql.byte_at(i + 1) == '*'.ord
-            i = skip_block_comment(sql, i)
-          elsif ch == ';'
-            seg = sql.byte_slice(start, i - start).strip
-            stmts << seg unless seg.empty?
-            i += 1
-            start = i
-          else
-            i += 1
-          end
-        end
-
-        tail = sql.byte_slice(start, len - start).strip
-        stmts << tail unless tail.empty?
-        stmts
+        ::PgWire::SqlUtils.split_statements(sql)
       end
 
-      # Returns the highest `$N` placeholder index found outside literals/comments.
       def max_param_index(sql : String) : Int32
-        max_idx = 0
-        i = 0
-        len = sql.bytesize
-
-        while i < len
-          ch = sql.byte_at(i).chr
-          if ch == '\''
-            i = skip_quoted(sql, i, '\'')
-          elsif ch == '"'
-            i = skip_quoted(sql, i, '"')
-          elsif ch == '-' && i + 1 < len && sql.byte_at(i + 1) == '-'.ord
-            i = skip_line_comment(sql, i)
-          elsif ch == '/' && i + 1 < len && sql.byte_at(i + 1) == '*'.ord
-            i = skip_block_comment(sql, i)
-          elsif ch == '$' && i + 1 < len && sql.byte_at(i + 1).chr.ascii_number?
-            j = i + 1
-            while j < len && sql.byte_at(j).chr.ascii_number?
-              j += 1
-            end
-            idx = sql.byte_slice(i + 1, j - (i + 1)).to_i32
-            max_idx = idx if idx > max_idx
-            i = j
-          else
-            i += 1
-          end
-        end
-
-        max_idx
+        ::PgWire::SqlUtils.max_param_index(sql)
       end
 
       # Substitutes `$1`, `$2`, ... placeholders with properly escaped/typed SQL literals.
@@ -1175,7 +842,6 @@ module Querious
         when OID_TEXT, OID_BYTEA, OID_DATE, OID_TIMESTAMP, OID_TIMESTAMPTZ
           quote_string(value)
         else
-          # Unspecified OID (0): infer literal type unless forced to string.
           return quote_string(value) if force_string_for_unknown
 
           trimmed = value.strip
@@ -1273,23 +939,13 @@ module Querious
       end
     end
 
-    # Multi-fiber PostgreSQL Wire Protocol v3.0 TCP server backed by a `Querious::Session`.
-    #
-    # Supports:
-    # - SSL negotiation (`SSLRequest` -> `'N'` plaintext fallback)
-    # - `CancelRequest` query cancellation
-    # - Trust (`AuthenticationOk`) and Cleartext Password (`AuthenticationCleartextPassword`) auth
-    # - Simple Query (`'Q'`) and Extended Query (`'P'`, `'B'`, `'D'`, `'E'`, `'S'`, `'C'`, `'H'`)
-    # - Streaming `RecordBatch` execution with deterministic immediate `#release`
-    # - `psql` and driver introspection queries (`SET`, `SHOW`, `BEGIN`/`COMMIT`/`ROLLBACK`,
-    #   `SELECT version()`, `SELECT current_database()`, `SELECT current_schema()`, etc.)
+    # Multi-fiber PostgreSQL Wire Protocol v3.0 TCP/TLS server backed by a `Querious::Session`
+    # and powered by `::PgWire::Server`.
     class Server
       alias SessionProvider = Proc(Querious::Security::TenantContext?, Querious::Session)
       alias QueryExecutor = Proc(String, Querious::Security::TenantContext?, Querious::CancellationToken, Querious::RecordBatchStream)
 
       getter session : Session
-      getter host : String
-      getter port : Int32
       getter server_version : String
       getter? require_ssl : Bool
       getter auth_provider : Security::AuthProvider?
@@ -1298,25 +954,18 @@ module Querious
       getter query_timeout : Time::Span?
       getter session_provider : SessionProvider?
       getter query_executor : QueryExecutor?
+      getter pgwire_server : ::PgWire::Server
 
-      @password : String?
-      @password_validator : Proc(String, String, Bool)?
-      @server : TCPServer
-      @running = Atomic(Bool).new(false)
-      @next_pid = Atomic(Int32).new(1000)
-      @exec_ctx : Fiber::ExecutionContext
-      @state_mutex = Sync::Mutex.new
-      @ssl_context : Atomic(OpenSSL::SSL::Context::Server?)
-      @active_sockets = Set(TCPSocket).new
-      @active_cancels = {} of {Int32, Int32} => CancellationToken
+      @tenant_mutex = Sync::Mutex.new
+      @pending_tenants = {} of Fiber => Security::TenantContext
 
       def initialize(
         @session : Session,
-        @host : String = "127.0.0.1",
+        host : String = "127.0.0.1",
         port : Int32 = 0,
-        @password : String? = nil,
-        @password_validator : Proc(String, String, Bool)? = nil,
-        @exec_ctx : Fiber::ExecutionContext = Fiber::ExecutionContext.default,
+        password : String? = nil,
+        password_validator : Proc(String, String, Bool)? = nil,
+        exec_ctx : Fiber::ExecutionContext = Fiber::ExecutionContext.default,
         @server_version : String = "16.0 (Querious #{Querious::VERSION})",
         ssl_context : OpenSSL::SSL::Context::Server? = nil,
         @require_ssl : Bool = false,
@@ -1326,87 +975,81 @@ module Querious
         @query_timeout : Time::Span? = nil,
         @session_provider : SessionProvider? = nil,
         @query_executor : QueryExecutor? = nil,
+        authenticator : ::PgWire::Authenticator? = nil,
+        ssl_context_provider : ::PgWire::Server::SslContextProvider? = nil,
+        reloadable_tls : Security::ReloadableTlsContext? = nil,
+        max_connections : Int32? = nil,
+        read_timeout : Time::Span? = nil,
+        write_timeout : Time::Span? = nil,
       )
-        @ssl_context = Atomic(OpenSSL::SSL::Context::Server?).new(ssl_context)
-        @server = TCPServer.new(@host, port)
-        @port = @server.local_address.port
         PgCatalog.register(@session)
+        @pgwire_server = uninitialized ::PgWire::Server
+
+        resolved_auth = authenticator || build_authenticator(password, password_validator)
+        resolved_ssl_provider = ssl_context_provider || (reloadable_tls ? -> : OpenSSL::SSL::Context::Server? { reloadable_tls.current } : nil)
+
+        extra_params = {
+          "search_path"         => "\"$user\", public",
+          "querious.tenant_id"  => "default",
+          "querious.project_id" => "default",
+        }
+        if to = @query_timeout
+          extra_params["statement_timeout"] = to.total_milliseconds.to_i64.to_s
+        end
+
+        @pgwire_server = ::PgWire::Server.new(
+          handler_factory: -> : ::PgWire::Handler { SessionHandler.new(self) },
+          host: host,
+          port: port,
+          authenticator: resolved_auth,
+          ssl_context: ssl_context,
+          ssl_context_provider: resolved_ssl_provider,
+          require_tls: @require_ssl,
+          max_connections: max_connections,
+          read_timeout: read_timeout,
+          write_timeout: write_timeout,
+          server_version: @server_version,
+          default_params: extra_params,
+          exec_ctx: exec_ctx,
+        )
+      end
+
+      def host : String
+        @pgwire_server.host
+      end
+
+      def port : Int32
+        @pgwire_server.port
       end
 
       def ssl_context : OpenSSL::SSL::Context::Server?
-        @ssl_context.get
+        @pgwire_server.ssl_context
       end
 
       # Hot-swaps the active TLS server context for all newly negotiated SSL
       # PostgreSQL connections without restarting the listener.
       def ssl_context=(ctx : OpenSSL::SSL::Context::Server?) : OpenSSL::SSL::Context::Server?
-        @ssl_context.set(ctx)
-        ctx
+        @pgwire_server.ssl_context = ctx
       end
 
       def running? : Bool
-        @running.get
+        @pgwire_server.running?
       end
 
-      # Starts accepting client connections in a background fiber.
+      def active_connections_count : Int32
+        @pgwire_server.active_connections_count
+      end
+
       def start : Nil
-        return if @running.swap(true)
-        @exec_ctx.spawn do
-          while @running.get
-            begin
-              client = @server.accept?
-              break unless client
-              spawn_connection(client)
-            rescue IO::Error
-              break
-            end
-          end
-        end
+        @pgwire_server.start
       end
 
-      # Stops accepting new connections and closes all active client sockets.
       def stop : Nil
-        return unless @running.swap(false)
-        @server.close rescue nil
-        sockets = @state_mutex.synchronize do
-          @active_cancels.each_value(&.cancel)
-          @active_cancels.clear
-          list = @active_sockets.to_a
-          @active_sockets.clear
-          list
-        end
-        sockets.each { |s| s.close rescue nil }
+        @pgwire_server.stop
       end
 
-      protected def auth_required? : Bool
-        !@password.nil? || !@password_validator.nil? || !@auth_provider.nil?
-      end
-
-      protected def verify_password(user : String, supplied : String) : Bool
-        if validator = @password_validator
-          validator.call(user, supplied)
-        elsif expected = @password
-          supplied == expected
-        else
-          true
-        end
-      end
-
-      protected def authenticate_with_provider(
-        user : String,
-        supplied : String,
-        requested_tenant : String? = nil,
-      ) : Security::TenantContext?
-        if provider = @auth_provider
-          provider.authenticate_password(
-            user,
-            supplied,
-            required_role: Security::Role::Query,
-            requested_tenant: requested_tenant,
-          )
-        else
-          nil
-        end
+      def shutdown : Nil
+        @pgwire_server.shutdown
       end
 
       protected def session_for(tenant_ctx : Security::TenantContext?) : Session
@@ -1419,69 +1062,83 @@ module Querious
         sess
       end
 
-      protected def next_backend_key : {Int32, Int32}
-        pid = @next_pid.add(1)
-        secret = Random::Secure.rand(Int32)
-        {pid, secret}
+      protected def store_tenant_context(tctx : Security::TenantContext) : Nil
+        @tenant_mutex.synchronize { @pending_tenants[Fiber.current] = tctx }
       end
 
-      protected def register_cancel(pid : Int32, secret : Int32, token : CancellationToken) : Nil
-        @state_mutex.synchronize { @active_cancels[{pid, secret}] = token }
+      protected def take_tenant_context : Security::TenantContext?
+        @tenant_mutex.synchronize { @pending_tenants.delete(Fiber.current) }
       end
 
-      protected def unregister_cancel(pid : Int32, secret : Int32) : Nil
-        @state_mutex.synchronize { @active_cancels.delete({pid, secret}) }
-      end
-
-      protected def trigger_cancel(pid : Int32, secret : Int32) : Nil
-        token = @state_mutex.synchronize { @active_cancels[{pid, secret}]? }
-        token.try(&.cancel)
-      end
-
-      private def spawn_connection(socket : TCPSocket) : Nil
-        @state_mutex.synchronize { @active_sockets.add(socket) }
-        @exec_ctx.spawn do
-          begin
-            Connection.new(self, socket).run
-          ensure
-            @state_mutex.synchronize { @active_sockets.delete(socket) }
-            socket.close rescue nil
+      private def build_authenticator(
+        password : String?,
+        password_validator : Proc(String, String, Bool)?,
+      ) : ::PgWire::Authenticator
+        if provider = @auth_provider
+          ::PgWire::CleartextAuthenticator.new do |auth_ctx, supplied|
+            requested_tenant = auth_ctx.startup_params["tenant_id"]?.presence
+            begin
+              tctx = provider.authenticate_password(
+                auth_ctx.user,
+                supplied,
+                required_role: Security::Role::Query,
+                requested_tenant: requested_tenant,
+              )
+              store_tenant_context(tctx)
+              ::PgWire::AuthResult.ok(
+                principal: tctx.principal.presence || auth_ctx.user,
+                extra_params: {
+                  "querious.tenant_id"  => tctx.tenant_id,
+                  "querious.project_id" => tctx.project_id,
+                },
+              )
+            rescue ex : Security::AuthenticationError
+              ::PgWire::AuthResult.fail(
+                ex.message || "password authentication failed for user \"#{auth_ctx.user}\"",
+                "28P01",
+              )
+            rescue ex : Security::AuthorizationError
+              ::PgWire::AuthResult.fail(
+                ex.message || "permission denied for user \"#{auth_ctx.user}\"",
+                "42501",
+              )
+            end
           end
+        elsif validator = password_validator
+          ::PgWire::CleartextAuthenticator.new do |auth_ctx, supplied|
+            validator.call(auth_ctx.user, supplied)
+          end
+        elsif pwd = password
+          ::PgWire::CleartextAuthenticator.new(pwd)
+        else
+          ::PgWire::TrustAuthenticator.new
         end
       end
 
-      # Prepared statement metadata stored per client connection.
-      private class PreparedStatement
-        getter name : String
-        getter query : String
-        getter raw_param_oids : Array(Int32)
-        getter described_param_oids : Array(Int32)
+      # Prepared statement metadata stored in `::PgWire::ConnectionContext#statements`.
+      private class QueriousStatement < ::PgWire::PreparedStatement
         getter meta_result : MetaResult?
         getter schema : Arrow::Schema?
-        getter? empty_query : Bool
 
         def initialize(
-          @name : String,
-          @query : String,
-          @raw_param_oids : Array(Int32),
-          @described_param_oids : Array(Int32),
+          name : String,
+          query : String,
+          param_oids : Array(Int32),
           @meta_result : MetaResult? = nil,
           @schema : Arrow::Schema? = nil,
-          @empty_query : Bool = false,
+          empty_query : Bool = false,
         )
+          super(name, query, param_oids, nil, empty_query: empty_query)
         end
       end
 
-      # Bound portal holding either a `MetaResult` or a lazily-executed `LogicalPlan`
-      # and optional open `RecordBatchStream` for paginated (`max_rows > 0`) execution.
-      private class Portal
-        getter name : String
-        getter statement_name : String
+      # Bound portal state holding either a `MetaResult` or a lazily-executed
+      # `LogicalPlan` and optional open `RecordBatchStream` for paginated execution.
+      private class PortalState
         getter bound_query : String
         getter meta_result : MetaResult?
         getter plan : LogicalPlan?
         getter? empty_query : Bool
-        getter result_formats : Array(Int16)
 
         property stream : RecordBatchStream?
         property task_context : TaskContext?
@@ -1492,13 +1149,10 @@ module Querious
         property exhausted : Bool = false
 
         def initialize(
-          @name : String,
-          @statement_name : String,
           @bound_query : String,
           @meta_result : MetaResult? = nil,
           @plan : LogicalPlan? = nil,
           @empty_query : Bool = false,
-          @result_formats : Array(Int16) = [] of Int16,
         )
         end
 
@@ -1506,8 +1160,6 @@ module Querious
           @plan.try(&.schema)
         end
 
-        # Deterministically releases any buffered off-GC `RecordBatch` and closes
-        # any open `RecordBatchStream`.
         def release : Nil
           if b = @current_batch
             @current_batch = nil
@@ -1521,57 +1173,22 @@ module Querious
         end
       end
 
-      # Per-TCP-connection PostgreSQL v3 protocol state machine.
-      private class Connection
+      # Per-connection `::PgWire::Handler` bridging `::PgWire::Server` to `Querious::Session`.
+      private class SessionHandler < ::PgWire::Handler
         @server : Server
-        @raw_socket : TCPSocket
-        @socket : IO
-        @ssl_active : Bool = false
-        @pid : Int32
-        @secret_key : Int32
-        @user : String = "querious"
-        @database : String
         @tenant_context : Security::TenantContext? = nil
         @resolved_session : Session? = nil
+        @database : String
         @statement_timeout : Time::Span?
-        @params : Hash(String, String)
-        @statements = {} of String => PreparedStatement
-        @portals = {} of String => Portal
-        @in_error_state = false
-        @row_buf = IO::Memory.new(256)
+        @portal_states = {} of String => PortalState
+        @cancel_mutex = Sync::Mutex.new
+        @active_cancel : CancellationToken? = nil
         @cell_buf = IO::Memory.new(64)
         @out_buf = IO::Memory.new(65_536)
 
-        def initialize(@server : Server, raw_socket : TCPSocket)
-          @raw_socket = raw_socket
-          @raw_socket.tcp_nodelay = true
-          @raw_socket.sync = false
-          @raw_socket.buffer_size = 65_536
-          @socket = raw_socket
-          @pid, @secret_key = @server.next_backend_key
+        def initialize(@server : Server)
           @database = @server.session.default_catalog_name
           @statement_timeout = @server.query_timeout
-          @params = {
-            "server_version"                => @server.server_version,
-            "server_version_num"            => "160000",
-            "server_encoding"               => "UTF8",
-            "client_encoding"               => "UTF8",
-            "standard_conforming_strings"   => "on",
-            "DateStyle"                     => "ISO, MDY",
-            "TimeZone"                      => "UTC",
-            "integer_datetimes"             => "on",
-            "is_superuser"                  => "off",
-            "search_path"                   => "\"$user\", public",
-            "transaction_isolation"         => "read committed",
-            "transaction_read_only"         => "off",
-            "default_transaction_read_only" => "off",
-            "max_identifier_length"         => "63",
-            "querious.tenant_id"            => "default",
-            "querious.project_id"           => "default",
-          }
-          if to = @statement_timeout
-            @params["statement_timeout"] = to.total_milliseconds.to_i64.to_s
-          end
         end
 
         def tenant_id : String
@@ -1582,602 +1199,354 @@ module Querious
           @resolved_session ||= @server.session_for(@tenant_context)
         end
 
-        def run : Nil
-          return unless perform_startup
-
-          loop do
-            msg = Wire.read_typed_message(@socket)
-            break unless msg
-            msg_type, payload = msg
-
-            # After an error in Extended Query protocol, discard messages until Sync ('S').
-            if @in_error_state
-              case msg_type
-              when 'S'
-                @in_error_state = false
-                Wire.write_ready_for_query(@socket, 'I')
-                @socket.flush
-              when 'X'
-                break
-              when 'Q'
-                @in_error_state = false
-                handle_simple_query(payload)
-              end
-              next
-            end
-
-            case msg_type
-            when 'Q'
-              handle_simple_query(payload)
-            when 'P'
-              handle_parse(payload)
-            when 'B'
-              handle_bind(payload)
-            when 'D'
-              handle_describe(payload)
-            when 'E'
-              handle_execute(payload)
-            when 'S'
-              Wire.write_ready_for_query(@socket, 'I')
-              @socket.flush
-            when 'C'
-              handle_close(payload)
-            when 'H'
-              @socket.flush
-            when 'X'
-              break
-            else
-              send_error("Unsupported PostgreSQL frontend message #{msg_type.inspect}", "0A000")
-              Wire.write_ready_for_query(@socket, 'I')
-              @socket.flush
-            end
-          end
-        rescue IO::Error
-          # Client disconnected
-        ensure
-          release_all_portals
-          @server.unregister_cancel(@pid, @secret_key)
-        end
-
-        private def perform_startup : Bool
-          requested_tenant : String? = nil
-
-          loop do
-            pkt = Wire.read_startup_packet(@socket)
-            return false unless pkt
-            code, payload = pkt
-
-            case code
-            when SSL_REQUEST_CODE
-              if ssl_ctx = @server.ssl_context
-                @socket.write_byte('S'.ord.to_u8)
-                @socket.flush
-                begin
-                  ssl = OpenSSL::SSL::Socket::Server.new(@raw_socket, ssl_ctx, sync_close: true)
-                  ssl.sync = false
-                  ssl.buffer_size = 65_536
-                  @socket = ssl
-                  @ssl_active = true
-                rescue OpenSSL::SSL::Error | IO::Error
-                  return false
-                end
-              else
-                # Decline SSL cleanly so clients fall back to plaintext TCP.
-                @socket.write_byte('N'.ord.to_u8)
-                @socket.flush
-              end
-            when CANCEL_REQUEST_CODE
-              if payload.size >= 8
-                r = IO::Memory.new(payload, writable: false)
-                target_pid = r.read_bytes(Int32, IO::ByteFormat::BigEndian)
-                target_secret = r.read_bytes(Int32, IO::ByteFormat::BigEndian)
-                @server.trigger_cancel(target_pid, target_secret)
-              end
-              return false
-            when PROTOCOL_VERSION_3
-              if @server.require_ssl? && !@ssl_active
-                Wire.write_error_response(@socket, "SSL connection is required", "28000", "FATAL")
-                @socket.flush
-                return false
-              end
-              startup_params = Wire.parse_startup_params(payload)
-              @user = startup_params["user"]? || "querious"
-              if db = startup_params["database"]?
-                @database = db unless db.empty?
-              end
-              if app = startup_params["application_name"]?
-                @params["application_name"] = app
-              end
-              if tid = startup_params["tenant_id"]?
-                requested_tenant = tid unless tid.empty?
-              end
-              break
-            else
-              Wire.write_error_response(@socket, "Unsupported protocol version: #{code}", "0A000")
-              @socket.flush
-              return false
-            end
-          end
-
-          if @server.auth_required?
-            Wire.write_auth_cleartext_password(@socket)
-            @socket.flush
-
-            pwd_msg = Wire.read_typed_message(@socket)
-            return false unless pwd_msg
-            msg_type, payload = pwd_msg
-            unless msg_type == 'p'
-              Wire.write_error_response(@socket, "Expected password message ('p')", "28P01")
-              @socket.flush
-              return false
-            end
-
-            supplied = Wire.read_cstring(IO::Memory.new(payload, writable: false))
-            if @server.auth_provider
-              begin
-                if ctx = @server.authenticate_with_provider(@user, supplied, requested_tenant)
-                  @tenant_context = ctx
-                  @params["querious.tenant_id"] = ctx.tenant_id
-                  @params["querious.project_id"] = ctx.project_id
-                end
-              rescue ex : Security::AuthenticationError
-                Wire.write_error_response(
-                  @socket,
-                  ex.message || "password authentication failed for user \"#{@user}\"",
-                  "28P01"
-                )
-                @socket.flush
-                return false
-              rescue ex : Security::AuthorizationError
-                Wire.write_error_response(
-                  @socket,
-                  ex.message || "permission denied for user \"#{@user}\"",
-                  "42501"
-                )
-                @socket.flush
-                return false
-              end
-            else
-              unless @server.verify_password(@user, supplied)
-                Wire.write_error_response(
-                  @socket,
-                  "password authentication failed for user \"#{@user}\"",
-                  "28P01"
-                )
-                @socket.flush
-                return false
-              end
-            end
-          end
-
+        def on_startup(ctx : ::PgWire::ConnectionContext) : Nil
+          @tenant_context = @server.take_tenant_context
+          @database = ctx.startup_params["database"]?.presence || @server.session.default_catalog_name
           @resolved_session = @server.session_for(@tenant_context)
-
-          Wire.write_auth_ok(@socket)
-          @params.each do |k, v|
-            Wire.write_parameter_status(@socket, k, v)
-          end
-          Wire.write_backend_key_data(@socket, @pid, @secret_key)
-          Wire.write_ready_for_query(@socket, 'I')
-          @socket.flush
-          true
         end
 
-        private def handle_simple_query(payload : Bytes) : Nil
-          sql = Wire.read_cstring(IO::Memory.new(payload, writable: false))
-          stmts = SqlParams.split_statements(sql)
-
+        def on_simple_query(ctx : ::PgWire::ConnectionContext, sql : String, writer : ::PgWire::RowWriter) : Nil
+          stmts = ::PgWire::SqlUtils.split_statements(sql)
           if stmts.empty?
-            Wire.write_empty_query_response(@socket)
-            Wire.write_ready_for_query(@socket, 'I')
-            @socket.flush
+            writer.write_empty_query
             return
           end
 
           stmts.each do |stmt_sql|
-            begin
-              if meta = try_handle_meta_query(stmt_sql)
-                write_meta_result(meta, send_row_desc: true)
+            with_pg_errors do
+              if meta = try_handle_meta_query(ctx, stmt_sql)
+                write_meta_result(writer.io, meta, send_row_desc: true)
               elsif PgCatalog.catalog_query?(stmt_sql)
                 if @server.quota_enforcer.nil? && @server.usage_meter.nil? &&
                    (fast_meta = PgCatalog.try_fast_catalog_query(stmt_sql, active_session))
-                  write_meta_result(fast_meta, send_row_desc: true)
+                  write_meta_result(writer.io, fast_meta, send_row_desc: true)
                 else
                   norm_sql = PgCatalog.normalize_pg_sql(stmt_sql)
                   plan = active_session.sql(norm_sql).build
-                  rows_sent = stream_plan_to_socket(plan, send_row_desc: true)
-                  Wire.write_command_complete(@socket, "SELECT #{rows_sent}")
+                  rows_sent = stream_plan_to_io(ctx, writer.io, plan, send_row_desc: true)
+                  writer.write_command_complete("SELECT #{rows_sent}")
                 end
               elsif executor = @server.query_executor
-                rows_sent = stream_executor_to_socket(executor, stmt_sql)
-                Wire.write_command_complete(@socket, "SELECT #{rows_sent}")
+                rows_sent = stream_executor_to_io(ctx, writer.io, executor, stmt_sql)
+                writer.write_command_complete("SELECT #{rows_sent}")
               else
                 plan = active_session.sql(stmt_sql).build
-                rows_sent = stream_plan_to_socket(plan, send_row_desc: true)
-                Wire.write_command_complete(@socket, "SELECT #{rows_sent}")
+                rows_sent = stream_plan_to_io(ctx, writer.io, plan, send_row_desc: true)
+                writer.write_command_complete("SELECT #{rows_sent}")
               end
-            rescue ex
-              send_exception_error(ex)
-              break
             end
           end
-
-          Wire.write_ready_for_query(@socket, 'I')
-          @socket.flush
         end
 
-        private def handle_parse(payload : Bytes) : Nil
-          reader = IO::Memory.new(payload, writable: false)
-          stmt_name = Wire.read_cstring(reader)
-          raw_query = Wire.read_cstring(reader)
-          num_params = reader.read_bytes(Int16, IO::ByteFormat::BigEndian).to_i32
-          if num_params < 0 || num_params * 4 > payload.size - reader.pos
-            raise Error.new("Invalid Parse parameter count: #{num_params}")
-          end
-          client_oids = Array(Int32).new(num_params) do
-            reader.read_bytes(Int32, IO::ByteFormat::BigEndian)
-          end
+        def on_parse(
+          ctx : ::PgWire::ConnectionContext,
+          stmt_name : String,
+          query : String,
+          param_oids : Array(Int32),
+        ) : ::PgWire::PreparedStatement
+          with_pg_errors do
+            trimmed = query.strip.rstrip(';').strip
+            if trimmed.empty?
+              return QueriousStatement.new(stmt_name, "", param_oids, empty_query: true)
+            end
 
-          trimmed = raw_query.strip.rstrip(';').strip
-          if trimmed.empty?
-            @statements[stmt_name] = PreparedStatement.new(
-              stmt_name, trimmed, client_oids, client_oids, empty_query: true
-            )
-            Wire.write_parse_complete(@socket)
-            return
-          end
+            max_idx = ::PgWire::SqlUtils.max_param_index(trimmed)
+            param_count = Math.max(param_oids.size, max_idx)
+            raw_oids = Array(Int32).new(param_count) { |i| i < param_oids.size ? param_oids[i] : OID_UNKNOWN }
 
-          max_idx = SqlParams.max_param_index(trimmed)
-          param_count = Math.max(num_params, max_idx)
-          raw_oids = Array(Int32).new(param_count) { |i| i < client_oids.size ? client_oids[i] : OID_UNKNOWN }
-          described_oids = Array(Int32).new(param_count) do |i|
-            oid = raw_oids[i]
-            oid == OID_UNKNOWN ? OID_TEXT : oid
-          end
+            if param_count == 0 && (meta = try_handle_meta_query(ctx, trimmed, mutate: false))
+              return QueriousStatement.new(stmt_name, trimmed, raw_oids, meta_result: meta)
+            end
 
-          if param_count == 0 && (meta = try_handle_meta_query(trimmed, mutate: false))
-            @statements[stmt_name] = PreparedStatement.new(
-              stmt_name, trimmed, raw_oids, described_oids, meta_result: meta
-            )
-            Wire.write_parse_complete(@socket)
-            return
-          end
-
-          # Validate SQL and extract output schema eagerly during Parse.
-          probe_sql = param_count > 0 ? SqlParams.substitute_probe(trimmed, raw_oids) : trimmed
-          if meta = try_handle_meta_query(probe_sql, mutate: false)
-            @statements[stmt_name] = PreparedStatement.new(
-              stmt_name, trimmed, raw_oids, described_oids, meta_result: meta
-            )
-          else
-            eff_probe = PgCatalog.catalog_query?(probe_sql) ? PgCatalog.normalize_pg_sql(probe_sql) : probe_sql
-            probe_plan = active_session.sql(eff_probe).build
-            @statements[stmt_name] = PreparedStatement.new(
-              stmt_name, trimmed, raw_oids, described_oids, schema: probe_plan.schema
-            )
-          end
-
-          Wire.write_parse_complete(@socket)
-        rescue ex
-          handle_extended_error(ex)
-        end
-
-        private def handle_bind(payload : Bytes) : Nil
-          reader = IO::Memory.new(payload, writable: false)
-          portal_name = Wire.read_cstring(reader)
-          stmt_name = Wire.read_cstring(reader)
-
-          stmt = @statements[stmt_name]? ||
-                 raise Error.new("Prepared statement #{stmt_name.inspect} does not exist")
-
-          num_fmt_codes = reader.read_bytes(Int16, IO::ByteFormat::BigEndian).to_i32
-          if num_fmt_codes < 0 || num_fmt_codes * 2 > payload.size - reader.pos
-            raise Error.new("Invalid Bind parameter format count: #{num_fmt_codes}")
-          end
-          param_formats = Array(Int16).new(num_fmt_codes) do
-            reader.read_bytes(Int16, IO::ByteFormat::BigEndian)
-          end
-
-          num_param_vals = reader.read_bytes(Int16, IO::ByteFormat::BigEndian).to_i32
-          if num_param_vals < 0 || num_param_vals * 4 > payload.size - reader.pos
-            raise Error.new("Invalid Bind parameter value count: #{num_param_vals}")
-          end
-          param_values = Array(String?).new(num_param_vals) do |idx|
-            val_len = reader.read_bytes(Int32, IO::ByteFormat::BigEndian)
-            if val_len < 0
-              nil
+            probe_sql = param_count > 0 ? SqlParams.substitute_probe(trimmed, raw_oids) : trimmed
+            if meta = try_handle_meta_query(ctx, probe_sql, mutate: false)
+              QueriousStatement.new(stmt_name, trimmed, raw_oids, meta_result: meta)
             else
-              if val_len > payload.size - reader.pos
-                raise IO::EOFError.new("Bind parameter length #{val_len} exceeds remaining payload (#{payload.size - reader.pos})")
-              end
-              raw = Bytes.new(val_len)
-              reader.read_fully(raw) if val_len > 0
-              fmt = if param_formats.empty?
-                      0_i16
-                    elsif param_formats.size == 1
-                      param_formats[0]
-                    elsif idx < param_formats.size
-                      param_formats[idx]
-                    else
-                      0_i16
-                    end
-              oid = idx < stmt.raw_param_oids.size ? stmt.raw_param_oids[idx] : OID_UNKNOWN
-              decode_param_value(raw, fmt, oid)
+              eff_probe = PgCatalog.catalog_query?(probe_sql) ? PgCatalog.normalize_pg_sql(probe_sql) : probe_sql
+              probe_plan = active_session.sql(eff_probe).build
+              QueriousStatement.new(stmt_name, trimmed, raw_oids, schema: probe_plan.schema)
             end
           end
-
-          # Read result column format codes (0 = text, 1 = binary) and honor them during Describe/Execute
-          num_res_fmts = reader.read_bytes(Int16, IO::ByteFormat::BigEndian).to_i32
-          if num_res_fmts < 0 || num_res_fmts * 2 > payload.size - reader.pos
-            raise Error.new("Invalid Bind result format count: #{num_res_fmts}")
-          end
-          result_formats = Array(Int16).new(num_res_fmts) do
-            reader.read_bytes(Int16, IO::ByteFormat::BigEndian)
-          end
-
-          # Release any previous portal bound under the same name
-          if prev = @portals.delete(portal_name)
-            prev.release
-          end
-
-          if stmt.empty_query?
-            @portals[portal_name] = Portal.new(portal_name, stmt_name, "", empty_query: true, result_formats: result_formats)
-            Wire.write_bind_complete(@socket)
-            return
-          end
-
-          bound_sql = if stmt.raw_param_oids.empty? && param_values.empty?
-                        stmt.query
-                      else
-                        SqlParams.substitute(stmt.query, param_values, stmt.raw_param_oids)
-                      end
-
-          if meta = try_handle_meta_query(bound_sql, mutate: false)
-            @portals[portal_name] = Portal.new(portal_name, stmt_name, bound_sql, meta_result: meta, result_formats: result_formats)
-            Wire.write_bind_complete(@socket)
-            return
-          end
-
-          plan = begin
-            eff_bound = PgCatalog.catalog_query?(bound_sql) ? PgCatalog.normalize_pg_sql(bound_sql) : bound_sql
-            active_session.sql(eff_bound).build
-          rescue ex : TypeError
-            # If unspecified (0) OIDs caused a numeric inference mismatch against a string
-            # column (e.g. code = $1 with "123"), retry quoting unspecified params as strings.
-            if !param_values.empty? && stmt.raw_param_oids.any? { |o| o == OID_UNKNOWN }
-              fallback_sql = SqlParams.substitute(
-                stmt.query, param_values, stmt.raw_param_oids, force_strings_for_unknown: true
-              )
-              bound_sql = fallback_sql
-              active_session.sql(fallback_sql).build
-            else
-              raise ex
-            end
-          end
-
-          @portals[portal_name] = Portal.new(portal_name, stmt_name, bound_sql, plan: plan, result_formats: result_formats)
-          Wire.write_bind_complete(@socket)
-        rescue ex
-          handle_extended_error(ex)
         end
 
-        private def handle_describe(payload : Bytes) : Nil
-          reader = IO::Memory.new(payload, writable: false)
-          kind_byte = reader.read_byte || raise Error.new("Empty Describe message")
-          target_name = Wire.read_cstring(reader)
+        def on_describe_statement(
+          ctx : ::PgWire::ConnectionContext,
+          stmt : ::PgWire::PreparedStatement,
+        ) : {Array(Int32), Array(FieldDescription)?}
+          described_oids = stmt.param_oids.map { |o| o == OID_UNKNOWN ? OID_TEXT : o }
+          return {described_oids, nil} if stmt.empty_query?
 
-          case kind_byte.chr
-          when 'S'
-            stmt = @statements[target_name]? ||
-                   raise Error.new("Prepared statement #{target_name.inspect} does not exist")
-            Wire.write_parameter_description(@socket, stmt.described_param_oids)
+          if qstmt = stmt.as?(QueriousStatement)
+            if meta = qstmt.meta_result
+              return {described_oids, meta.returns_rows? ? meta.fields : nil}
+            elsif schema = qstmt.schema
+              return {described_oids, FieldDescription.from_schema(schema)}
+            end
+          end
+
+          {described_oids, stmt.fields}
+        end
+
+        def on_bind(
+          ctx : ::PgWire::ConnectionContext,
+          portal : ::PgWire::Portal,
+          stmt : ::PgWire::PreparedStatement,
+        ) : Nil
+          with_pg_errors do
+            @portal_states.delete(portal.name).try(&.release)
+
             if stmt.empty_query?
-              Wire.write_no_data(@socket)
-            elsif meta = stmt.meta_result
-              if meta.returns_rows?
-                Wire.write_row_description(@socket, meta.fields)
-              else
-                Wire.write_no_data(@socket)
-              end
-            elsif schema = stmt.schema
-              Wire.write_row_description(@socket, schema)
-            else
-              Wire.write_no_data(@socket)
+              @portal_states[portal.name] = PortalState.new("", empty_query: true)
+              return
             end
-          when 'P'
-            portal = @portals[target_name]? ||
-                     raise Error.new("Portal #{target_name.inspect} does not exist")
-            if portal.empty_query?
-              Wire.write_no_data(@socket)
-            elsif meta = portal.meta_result
-              if meta.returns_rows?
-                formatted_fields = meta.fields.map_with_index do |f, idx|
-                  FieldDescription.new(
-                    name: f.name,
-                    type_oid: f.type_oid,
-                    attr_num: f.attr_num,
-                    table_oid: f.table_oid,
-                    type_size: f.type_size,
-                    type_modifier: f.type_modifier,
-                    format_code: Wire.resolve_format_code(portal.result_formats, idx),
-                  )
-                end
-                Wire.write_row_description(@socket, formatted_fields)
-              else
-                Wire.write_no_data(@socket)
-              end
-            elsif schema = portal.schema
-              Wire.write_row_description(@socket, schema, portal.result_formats)
-            else
-              Wire.write_no_data(@socket)
+
+            param_values = portal.params_as_strings
+            bound_sql = if stmt.param_oids.empty? && param_values.empty?
+                          stmt.query
+                        else
+                          SqlParams.substitute(stmt.query, param_values, stmt.param_oids)
+                        end
+
+            if meta = try_handle_meta_query(ctx, bound_sql, mutate: false)
+              @portal_states[portal.name] = PortalState.new(bound_sql, meta_result: meta)
+              return
             end
+
+            plan = begin
+              eff_bound = PgCatalog.catalog_query?(bound_sql) ? PgCatalog.normalize_pg_sql(bound_sql) : bound_sql
+              active_session.sql(eff_bound).build
+            rescue ex : TypeError
+              if !param_values.empty? && stmt.param_oids.any? { |o| o == OID_UNKNOWN }
+                fallback_sql = SqlParams.substitute(
+                  stmt.query, param_values, stmt.param_oids, force_strings_for_unknown: true
+                )
+                bound_sql = fallback_sql
+                active_session.sql(fallback_sql).build
+              else
+                raise ex
+              end
+            end
+
+            @portal_states[portal.name] = PortalState.new(bound_sql, plan: plan)
+          end
+        end
+
+        def on_describe_portal(
+          ctx : ::PgWire::ConnectionContext,
+          portal : ::PgWire::Portal,
+        ) : Array(FieldDescription)?
+          return nil if portal.empty_query?
+          state = @portal_states[portal.name]?
+          return nil unless state && !state.empty_query?
+
+          if meta = state.meta_result
+            return nil unless meta.returns_rows?
+            meta.fields.map_with_index { |f, idx| f.with_format(portal.format_for_column(idx)) }
+          elsif schema = state.schema
+            FieldDescription.from_schema(schema, portal.result_formats)
           else
-            raise Error.new("Invalid Describe target type: #{kind_byte.chr.inspect}")
+            nil
           end
-        rescue ex
-          handle_extended_error(ex)
         end
 
-        private def handle_execute(payload : Bytes) : Nil
-          reader = IO::Memory.new(payload, writable: false)
-          portal_name = Wire.read_cstring(reader)
-          max_rows = reader.read_bytes(Int32, IO::ByteFormat::BigEndian)
+        def on_execute(
+          ctx : ::PgWire::ConnectionContext,
+          portal : ::PgWire::Portal,
+          max_rows : Int32,
+          writer : ::PgWire::RowWriter,
+        ) : Nil
+          with_pg_errors do
+            state = @portal_states[portal.name]? ||
+                    raise ::PgWire::QueryError.new("ERROR", "34000", "Portal #{portal.name.inspect} does not exist")
 
-          portal = @portals[portal_name]? ||
-                   raise Error.new("Portal #{portal_name.inspect} does not exist")
+            if state.empty_query?
+              writer.write_empty_query
+              return
+            end
 
-          if portal.empty_query?
-            Wire.write_empty_query_response(@socket)
-            return
+            if state.meta_result
+              meta = try_handle_meta_query(ctx, state.bound_query, mutate: true) || state.meta_result.not_nil!
+              execute_meta_portal(state, meta, max_rows, writer)
+              return
+            end
+
+            plan = state.plan || raise Error.new("Portal #{portal.name.inspect} has no executable plan")
+            execute_plan_portal(ctx, portal, state, plan, max_rows, writer)
           end
-
-          if portal.meta_result
-            # Re-evaluate meta query with mutations enabled (e.g. SET / DEALLOCATE)
-            meta = try_handle_meta_query(portal.bound_query, mutate: true) || portal.meta_result.not_nil!
-            execute_meta_portal(portal, meta, max_rows)
-            return
-          end
-
-          plan = portal.plan || raise Error.new("Portal #{portal_name.inspect} has no executable plan")
-          execute_plan_portal(portal, plan, max_rows)
-        rescue ex
-          handle_extended_error(ex)
         end
 
-        private def execute_meta_portal(portal : Portal, meta : MetaResult, max_rows : Int32) : Nil
+        def on_close(ctx : ::PgWire::ConnectionContext, target_type : Char, name : String) : Nil
+          if target_type == 'P'
+            @portal_states.delete(name).try(&.release)
+          end
+        end
+
+        def on_cancel(ctx : ::PgWire::ConnectionContext) : Nil
+          token = @cancel_mutex.synchronize { @active_cancel }
+          token.try(&.cancel)
+        end
+
+        def on_disconnect(ctx : ::PgWire::ConnectionContext) : Nil
+          release_all_portals
+        end
+
+        private def execute_meta_portal(
+          state : PortalState,
+          meta : MetaResult,
+          max_rows : Int32,
+          writer : ::PgWire::RowWriter,
+        ) : Nil
           unless meta.returns_rows?
-            portal.exhausted = true
-            Wire.write_command_complete(@socket, meta.command_tag)
+            state.exhausted = true
+            writer.write_command_complete(meta.command_tag)
             return
           end
 
           sent = 0_i64
           total = meta.rows.size
-          while portal.meta_row_offset < total
+          while state.meta_row_offset < total
             break if max_rows > 0 && sent >= max_rows
-            Wire.write_data_row_strings(@socket, meta.rows[portal.meta_row_offset])
-            portal.meta_row_offset += 1
+            writer.write_row_strings(meta.rows[state.meta_row_offset])
+            state.meta_row_offset += 1
             sent += 1
           end
 
-          if portal.meta_row_offset < total
-            Wire.write_portal_suspended(@socket)
+          if state.meta_row_offset < total
+            writer.write_portal_suspended
           else
-            portal.exhausted = true
+            state.exhausted = true
             tag = meta.command_tag.starts_with?("SELECT") ? "SELECT #{sent}" : meta.command_tag
-            Wire.write_command_complete(@socket, tag)
+            writer.write_command_complete(tag)
           end
         end
 
-        private def execute_plan_portal(portal : Portal, plan : LogicalPlan, max_rows : Int32) : Nil
-          if portal.exhausted
-            Wire.write_command_complete(@socket, "SELECT 0")
+        private def execute_plan_portal(
+          ctx : ::PgWire::ConnectionContext,
+          portal : ::PgWire::Portal,
+          state : PortalState,
+          plan : LogicalPlan,
+          max_rows : Int32,
+          writer : ::PgWire::RowWriter,
+        ) : Nil
+          if state.exhausted
+            writer.write_command_complete("SELECT 0")
             return
           end
 
           permit = @server.quota_enforcer.try(&.acquire_query_slot!(tenant_id))
-          cancel = CancellationToken.new(@statement_timeout)
-          @server.register_cancel(@pid, @secret_key, cancel)
+          cancel = register_active_cancel(ctx)
           begin
             if max_rows <= 0
               rows_sent = 0_i64
-              if batch = portal.current_batch
-                portal.current_batch = nil
+              if batch = state.current_batch
+                state.current_batch = nil
                 begin
-                  rows_sent += emit_batch_rows(batch, portal.current_row_offset, Int32::MAX, portal.result_formats)
+                  rows_sent += emit_batch_rows(writer.io, batch, state.current_row_offset, Int32::MAX, portal.result_formats)
                 ensure
                   batch.release
                 end
-                portal.current_row_offset = 0
+                state.current_row_offset = 0
               end
 
-              stream = portal.stream
+              stream = state.stream
               unless stream
-                if (executor = @server.query_executor) && !PgCatalog.catalog_query?(portal.bound_query)
-                  stream = executor.call(portal.bound_query, @tenant_context, cancel)
+                if (executor = @server.query_executor) && !PgCatalog.catalog_query?(state.bound_query)
+                  stream = executor.call(state.bound_query, @tenant_context, cancel)
                 else
-                  stream, ctx = execute_local_plan_stream(plan, cancel)
-                  portal.task_context = ctx
+                  stream, tctx = execute_local_plan_stream(plan, cancel)
+                  state.task_context = tctx
                 end
               end
-              portal.stream = nil
+              state.stream = nil
               stream.each_batch do |batch|
                 begin
                   cancel.check!
-                  portal.scanned_bytes += estimate_batch_bytes(batch)
-                  enforce_pg_query_budgets!(portal.task_context, portal.scanned_bytes)
-                  rows_sent += emit_batch_rows(batch, 0, Int32::MAX, portal.result_formats)
+                  state.scanned_bytes += estimate_batch_bytes(batch)
+                  enforce_pg_query_budgets!(state.task_context, state.scanned_bytes)
+                  rows_sent += emit_batch_rows(writer.io, batch, 0, Int32::MAX, portal.result_formats)
                 ensure
                   batch.release
                 end
               end
-              portal.exhausted = true
-              enforce_pg_query_budgets!(portal.task_context, portal.scanned_bytes)
-              effective_scan = (ctx = portal.task_context) ? Math.max(ctx.scanned_bytes, portal.scanned_bytes) : portal.scanned_bytes
+              state.exhausted = true
+              enforce_pg_query_budgets!(state.task_context, state.scanned_bytes)
+              effective_scan = (tctx = state.task_context) ? Math.max(tctx.scanned_bytes, state.scanned_bytes) : state.scanned_bytes
               @server.usage_meter.try(&.record_query(tenant_id, queried_bytes: effective_scan))
-              Wire.write_command_complete(@socket, "SELECT #{rows_sent}")
+              writer.write_command_complete("SELECT #{rows_sent}")
             else
-              stream = portal.stream
+              stream = state.stream
               unless stream
-                if (executor = @server.query_executor) && !PgCatalog.catalog_query?(portal.bound_query)
-                  stream = executor.call(portal.bound_query, @tenant_context, cancel)
+                if (executor = @server.query_executor) && !PgCatalog.catalog_query?(state.bound_query)
+                  stream = executor.call(state.bound_query, @tenant_context, cancel)
                 else
-                  stream, ctx = execute_local_plan_stream(plan, cancel)
-                  portal.task_context = ctx
+                  stream, tctx = execute_local_plan_stream(plan, cancel)
+                  state.task_context = tctx
                 end
-                portal.stream = stream
+                state.stream = stream
               end
 
               sent = 0_i64
               while sent < max_rows
                 cancel.check!
-                batch = portal.current_batch
+                batch = state.current_batch
                 unless batch
                   batch = next_batch_from_stream(stream)
                   unless batch
-                    portal.exhausted = true
-                    portal.release
+                    state.exhausted = true
+                    state.release
                     break
                   end
-                  portal.scanned_bytes += estimate_batch_bytes(batch)
+                  state.scanned_bytes += estimate_batch_bytes(batch)
                   begin
-                    enforce_pg_query_budgets!(portal.task_context, portal.scanned_bytes)
+                    enforce_pg_query_budgets!(state.task_context, state.scanned_bytes)
                   rescue ex
                     batch.release
                     raise ex
                   end
-                  portal.current_batch = batch
-                  portal.current_row_offset = 0
+                  state.current_batch = batch
+                  state.current_row_offset = 0
                 end
 
                 remaining = (max_rows - sent).to_i32
                 batch_rows = batch.row_count
-                emitted = emit_batch_rows(batch, portal.current_row_offset, remaining, portal.result_formats)
+                emitted = emit_batch_rows(writer.io, batch, state.current_row_offset, remaining, portal.result_formats)
                 sent += emitted
-                portal.current_row_offset += emitted
+                state.current_row_offset += emitted
 
-                if portal.current_row_offset >= batch_rows
-                  portal.current_batch = nil
-                  portal.current_row_offset = 0
+                if state.current_row_offset >= batch_rows
+                  state.current_batch = nil
+                  state.current_row_offset = 0
                   batch.release
                 end
               end
 
-              if portal.exhausted
-                enforce_pg_query_budgets!(portal.task_context, portal.scanned_bytes)
-                effective_scan = (ctx = portal.task_context) ? Math.max(ctx.scanned_bytes, portal.scanned_bytes) : portal.scanned_bytes
+              if state.exhausted
+                enforce_pg_query_budgets!(state.task_context, state.scanned_bytes)
+                effective_scan = (tctx = state.task_context) ? Math.max(tctx.scanned_bytes, state.scanned_bytes) : state.scanned_bytes
                 @server.usage_meter.try(&.record_query(tenant_id, queried_bytes: effective_scan))
-                Wire.write_command_complete(@socket, "SELECT #{sent}")
+                writer.write_command_complete("SELECT #{sent}")
               else
-                Wire.write_portal_suspended(@socket)
+                writer.write_portal_suspended
               end
             end
           rescue ex
-            portal.release
+            state.release
             raise ex
           ensure
-            @server.unregister_cancel(@pid, @secret_key)
+            clear_active_cancel
             permit.try(&.release)
           end
+        end
+
+        private def register_active_cancel(ctx : ::PgWire::ConnectionContext) : CancellationToken
+          token = CancellationToken.new(@statement_timeout)
+          token.cancel if ctx.cancelled?
+          @cancel_mutex.synchronize { @active_cancel = token }
+          token
+        end
+
+        private def clear_active_cancel : Nil
+          @cancel_mutex.synchronize { @active_cancel = nil }
         end
 
         private def next_batch_from_stream(stream : RecordBatchStream) : Arrow::RecordBatch?
@@ -2194,27 +1563,6 @@ module Querious
               # Skip Watermark / CheckpointBarrier
             end
           end
-        end
-
-        private def handle_close(payload : Bytes) : Nil
-          reader = IO::Memory.new(payload, writable: false)
-          kind_byte = reader.read_byte || raise Error.new("Empty Close message")
-          name = Wire.read_cstring(reader)
-
-          case kind_byte.chr
-          when 'S'
-            @statements.delete(name)
-          when 'P'
-            if p = @portals.delete(name)
-              p.release
-            end
-          else
-            raise Error.new("Invalid Close target type: #{kind_byte.chr.inspect}")
-          end
-
-          Wire.write_close_complete(@socket)
-        rescue ex
-          handle_extended_error(ex)
         end
 
         private def build_task_context(sess : Session, cancel : CancellationToken) : TaskContext
@@ -2239,27 +1587,31 @@ module Querious
           if phys.output_partitions > 1
             phys = Physical::CoalescePartitionsExec.new(phys)
           end
-          ctx = build_task_context(sess, cancel)
-          {phys.execute(0, ctx), ctx}
+          tctx = build_task_context(sess, cancel)
+          {phys.execute(0, tctx), tctx}
         end
 
         private def estimate_batch_bytes(batch : Arrow::RecordBatch) : Int64
           batch.row_count.to_i64 * Math.max(batch.schema.size, 1).to_i64 * 8_i64
         end
 
-        private def enforce_pg_query_budgets!(ctx : TaskContext?, scanned_bytes : Int64) : Nil
-          ctx.try(&.check_memory_limit!)
+        private def enforce_pg_query_budgets!(tctx : TaskContext?, scanned_bytes : Int64) : Nil
+          tctx.try(&.check_memory_limit!)
           if qe = @server.quota_enforcer
-            effective_scan = ctx ? Math.max(ctx.scanned_bytes, scanned_bytes) : scanned_bytes
-            query_mem = (ctx && ctx.memory_limit_bytes) ? ctx.memory_pool.used_bytes : 0_i64
+            effective_scan = tctx ? Math.max(tctx.scanned_bytes, scanned_bytes) : scanned_bytes
+            query_mem = (tctx && tctx.memory_limit_bytes) ? tctx.memory_pool.used_bytes : 0_i64
             qe.enforce_query_budgets!(tenant_id, memory_bytes: query_mem, scan_bytes: effective_scan)
           end
         end
 
-        private def stream_executor_to_socket(executor : Server::QueryExecutor, sql : String) : Int64
+        private def stream_executor_to_io(
+          ctx : ::PgWire::ConnectionContext,
+          io : IO,
+          executor : Server::QueryExecutor,
+          sql : String,
+        ) : Int64
           permit = @server.quota_enforcer.try(&.acquire_query_slot!(tenant_id))
-          cancel = CancellationToken.new(@statement_timeout)
-          @server.register_cancel(@pid, @secret_key, cancel)
+          cancel = register_active_cancel(ctx)
           rows_sent = 0_i64
           scanned_bytes = 0_i64
           stream : RecordBatchStream? = nil
@@ -2273,11 +1625,11 @@ module Querious
               scanned_bytes += estimate_batch_bytes(fb)
               enforce_pg_query_budgets!(nil, scanned_bytes)
             end
-            Wire.write_row_description(@socket, exec_stream.schema)
+            Wire.write_row_description(io, exec_stream.schema)
             if fb = first_batch
               first_batch = nil
               begin
-                rows_sent += emit_batch_rows(fb, 0, Int32::MAX)
+                rows_sent += emit_batch_rows(io, fb, 0, Int32::MAX)
               ensure
                 fb.release
               end
@@ -2287,7 +1639,7 @@ module Querious
                 cancel.check!
                 scanned_bytes += estimate_batch_bytes(batch)
                 enforce_pg_query_budgets!(nil, scanned_bytes)
-                rows_sent += emit_batch_rows(batch, 0, Int32::MAX)
+                rows_sent += emit_batch_rows(io, batch, 0, Int32::MAX)
               ensure
                 batch.release
               end
@@ -2297,34 +1649,38 @@ module Querious
           ensure
             first_batch.try(&.release)
             stream.try(&.close)
-            @server.unregister_cancel(@pid, @secret_key)
+            clear_active_cancel
             permit.try(&.release)
           end
           rows_sent
         end
 
-        private def stream_plan_to_socket(plan : LogicalPlan, send_row_desc : Bool = false) : Int64
+        private def stream_plan_to_io(
+          ctx : ::PgWire::ConnectionContext,
+          io : IO,
+          plan : LogicalPlan,
+          send_row_desc : Bool = false,
+        ) : Int64
           permit = @server.quota_enforcer.try(&.acquire_query_slot!(tenant_id))
-          cancel = CancellationToken.new(@statement_timeout)
-          @server.register_cancel(@pid, @secret_key, cancel)
+          cancel = register_active_cancel(ctx)
           rows_sent = 0_i64
           scanned_bytes = 0_i64
           stream : RecordBatchStream? = nil
           first_batch : Arrow::RecordBatch? = nil
           begin
-            exec_stream, ctx = execute_local_plan_stream(plan, cancel)
+            exec_stream, tctx = execute_local_plan_stream(plan, cancel)
             stream = exec_stream
             first_batch = next_batch_from_stream(exec_stream)
             if fb = first_batch
               cancel.check!
               scanned_bytes += estimate_batch_bytes(fb)
-              enforce_pg_query_budgets!(ctx, scanned_bytes)
+              enforce_pg_query_budgets!(tctx, scanned_bytes)
             end
-            Wire.write_row_description(@socket, plan.schema) if send_row_desc
+            Wire.write_row_description(io, plan.schema) if send_row_desc
             if fb = first_batch
               first_batch = nil
               begin
-                rows_sent += emit_batch_rows(fb, 0, Int32::MAX)
+                rows_sent += emit_batch_rows(io, fb, 0, Int32::MAX)
               ensure
                 fb.release
               end
@@ -2333,76 +1689,56 @@ module Querious
               begin
                 cancel.check!
                 scanned_bytes += estimate_batch_bytes(batch)
-                enforce_pg_query_budgets!(ctx, scanned_bytes)
-                rows_sent += emit_batch_rows(batch, 0, Int32::MAX)
+                enforce_pg_query_budgets!(tctx, scanned_bytes)
+                rows_sent += emit_batch_rows(io, batch, 0, Int32::MAX)
               ensure
                 batch.release
               end
             end
-            enforce_pg_query_budgets!(ctx, scanned_bytes)
-            effective_scan = Math.max(ctx.scanned_bytes, scanned_bytes)
+            enforce_pg_query_budgets!(tctx, scanned_bytes)
+            effective_scan = Math.max(tctx.scanned_bytes, scanned_bytes)
             @server.usage_meter.try(&.record_query(tenant_id, queried_bytes: effective_scan))
           ensure
             first_batch.try(&.release)
             stream.try(&.close)
-            @server.unregister_cancel(@pid, @secret_key)
+            clear_active_cancel
             permit.try(&.release)
           end
           rows_sent
         end
 
-        # Streams up to `limit` logical rows from `batch` starting at `start_offset`.
         private def emit_batch_rows(
+          io : IO,
           batch : Arrow::RecordBatch,
           start_offset : Int32,
           limit : Int32,
-          result_formats : Array(Int16)? = nil,
+          result_formats : Array(::PgWire::FormatCode)? = nil,
         ) : Int32
-          Wire.write_batch_data_rows(@socket, batch, start_offset, limit, @out_buf, @cell_buf, result_formats)
+          Wire.write_batch_data_rows(io, batch, start_offset, limit, @out_buf, @cell_buf, result_formats)
         end
 
-        private def write_meta_result(meta : MetaResult, send_row_desc : Bool) : Nil
+        private def write_meta_result(io : IO, meta : MetaResult, send_row_desc : Bool) : Nil
           @out_buf.clear
           if meta.returns_rows?
-            if send_row_desc
-              Wire.write_row_description(@out_buf, meta.fields)
-            end
+            ::PgWire::Codec.write_row_description(@out_buf, meta.fields) if send_row_desc
             meta.rows.each do |row|
-              msg_start = @out_buf.pos
-              hdr = uninitialized UInt8[7]
-              hdr[0] = 'D'.ord.to_u8
-              hdr[1] = 0_u8
-              hdr[2] = 0_u8
-              hdr[3] = 0_u8
-              hdr[4] = 0_u8
-              IO::ByteFormat::BigEndian.encode(row.size.to_i16, hdr.to_slice[5, 2])
-              @out_buf.write(hdr.to_slice)
-              row.each do |val|
-                if val.nil?
-                  @out_buf.write(Wire::NULL_CELL_BYTES.to_slice)
-                else
-                  slice = val.to_slice
-                  lb = uninitialized UInt8[4]
-                  IO::ByteFormat::BigEndian.encode(slice.size.to_i32, lb.to_slice)
-                  @out_buf.write(lb.to_slice)
-                  @out_buf.write(slice) unless slice.empty?
-                end
-              end
-              msg_len = (@out_buf.pos - msg_start - 1).to_i32
-              IO::ByteFormat::BigEndian.encode(msg_len, Slice.new(@out_buf.buffer + msg_start + 1, 4))
+              ::PgWire::Codec.write_data_row_strings(@out_buf, row)
             end
           end
-          Wire.write_command_complete(@out_buf, meta.command_tag)
-          @socket.write(@out_buf.to_slice)
+          ::PgWire::Codec.write_command_complete(@out_buf, meta.command_tag)
+          io.write(@out_buf.to_slice)
           @out_buf.clear
         end
 
         # Recognizes common `psql` and PostgreSQL driver introspection/session commands.
-        private def try_handle_meta_query(sql : String, mutate : Bool = true) : MetaResult?
+        private def try_handle_meta_query(
+          ctx : ::PgWire::ConnectionContext,
+          sql : String,
+          mutate : Bool = true,
+        ) : MetaResult?
           trimmed = sql.strip.rstrip(';').strip
           return nil if trimmed.empty?
 
-          # Fast reject normal SELECT ... FROM ... queries without allocating `trimmed.upcase`
           first = trimmed.byte_at(0)
           if (first == 'S'.ord.to_u8 || first == 's'.ord.to_u8) && trimmed.bytesize > 12
             b1 = trimmed.byte_at(1)
@@ -2416,7 +1752,6 @@ module Querious
 
           up = trimmed.upcase
 
-          # Transaction control commands (no-op in analytical engine)
           if up == "BEGIN" || up.starts_with?("BEGIN ") || up.starts_with?("START TRANSACTION")
             return MetaResult.new([] of FieldDescription, [] of Array(String?), "BEGIN")
           end
@@ -2433,17 +1768,16 @@ module Querious
             return MetaResult.new([] of FieldDescription, [] of Array(String?), "RELEASE")
           end
 
-          # SET <param> [= | TO] <value> / SET TIME ZONE <value> / SET NAMES <value>
           if up.starts_with?("SET ")
             if mutate
               if m = /\ASET\s+(?:SESSION\s+|LOCAL\s+)?TIME\s+ZONE\s+(.+)\z/i.match(trimmed)
                 val = strip_sql_quotes(m[1].strip)
                 val = "UTC" if val.upcase == "DEFAULT" || val.upcase == "LOCAL"
-                set_session_param("TimeZone", val)
+                set_session_param(ctx, "TimeZone", val)
               elsif m = /\ASET\s+NAMES\s+(.+)\z/i.match(trimmed)
-                set_session_param("client_encoding", strip_sql_quotes(m[1].strip))
+                set_session_param(ctx, "client_encoding", strip_sql_quotes(m[1].strip))
               elsif m = /\ASET\s+(?:SESSION\s+|LOCAL\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*(?:=|TO)\s*(.+)\z/i.match(trimmed)
-                set_session_param(m[1], strip_sql_quotes(m[2].strip))
+                set_session_param(ctx, m[1], strip_sql_quotes(m[2].strip))
               end
             end
             return MetaResult.new([] of FieldDescription, [] of Array(String?), "SET")
@@ -2457,9 +1791,9 @@ module Querious
             if mutate
               target = trimmed.sub(/\ADEALLOCATE\s+(?:PREPARE\s+)?/i, "").strip
               if target.upcase == "ALL"
-                @statements.clear
+                ctx.statements.clear
               else
-                @statements.delete(target.strip('"'))
+                ctx.statements.delete(target.strip('"'))
               end
             end
             return MetaResult.new([] of FieldDescription, [] of Array(String?), "DEALLOCATE")
@@ -2467,28 +1801,28 @@ module Querious
 
           if up.starts_with?("DISCARD ")
             if mutate
-              @statements.clear
+              ctx.statements.clear
+              ctx.portals.clear
               release_all_portals
             end
             return MetaResult.new([] of FieldDescription, [] of Array(String?), "DISCARD")
           end
 
-          # SHOW TIME ZONE / SHOW TRANSACTION ISOLATION LEVEL / SHOW <param> / SHOW ALL
           if /\ASHOW\s+TIME\s+ZONE\z/i.matches?(trimmed)
-            val = lookup_session_param("TimeZone")
+            val = lookup_session_param(ctx, "TimeZone")
             return MetaResult.new(
               [FieldDescription.new("TimeZone", OID_TEXT, 1_i16)],
               [[val.as(String?)]],
-              "SHOW"
+              "SHOW",
             )
           end
 
           if /\ASHOW\s+TRANSACTION\s+ISOLATION\s+LEVEL\z/i.matches?(trimmed)
-            val = lookup_session_param("transaction_isolation")
+            val = lookup_session_param(ctx, "transaction_isolation")
             return MetaResult.new(
               [FieldDescription.new("transaction_isolation", OID_TEXT, 1_i16)],
               [[val.as(String?)]],
-              "SHOW"
+              "SHOW",
             )
           end
 
@@ -2499,16 +1833,15 @@ module Querious
                 FieldDescription.new("name", OID_TEXT, 1_i16),
                 FieldDescription.new("setting", OID_TEXT, 2_i16),
               ]
-              rows = @params.keys.sort!.map { |k| [k.as(String?), @params[k].as(String?)] }
+              rows = ctx.server_params.keys.sort!.map { |k| [k.as(String?), ctx.server_params[k].as(String?)] }
               return MetaResult.new(fields, rows, "SHOW")
             else
-              val = lookup_session_param(param)
+              val = lookup_session_param(ctx, param)
               fields = [FieldDescription.new(param.downcase, OID_TEXT, 1_i16)]
               return MetaResult.new(fields, [[val.as(String?)]], "SHOW")
             end
           end
 
-          # Simple FROM-less SELECT introspection queries used by psql, Grafana & PG drivers
           if up.starts_with?("SELECT ") && !/\bFROM\b/i.matches?(trimmed)
             if m = /\ASELECT\s+version\s*\(\s*\)(?:\s+AS\s+"?([A-Za-z_][A-Za-z0-9_]*)"?)?\z/i.match(trimmed)
               col = m[1]? || "version"
@@ -2516,7 +1849,7 @@ module Querious
               return MetaResult.new(
                 [FieldDescription.new(col, OID_TEXT, 1_i16)],
                 [[ver.as(String?)]],
-                "SELECT 1"
+                "SELECT 1",
               )
             end
 
@@ -2525,7 +1858,7 @@ module Querious
               return MetaResult.new(
                 [FieldDescription.new(col, OID_TEXT, 1_i16)],
                 [[@database.as(String?)]],
-                "SELECT 1"
+                "SELECT 1",
               )
             end
 
@@ -2534,7 +1867,7 @@ module Querious
               return MetaResult.new(
                 [FieldDescription.new(col, OID_TEXT, 1_i16)],
                 [[active_session.default_schema_name.as(String?)]],
-                "SELECT 1"
+                "SELECT 1",
               )
             end
 
@@ -2545,7 +1878,7 @@ module Querious
               return MetaResult.new(
                 [FieldDescription.new(col, OID_TEXT, 1_i16)],
                 [[val.as(String?)]],
-                "SELECT 1"
+                "SELECT 1",
               )
             end
 
@@ -2553,8 +1886,8 @@ module Querious
               col = m[1]? || "current_user"
               return MetaResult.new(
                 [FieldDescription.new(col, OID_TEXT, 1_i16)],
-                [[@user.as(String?)]],
-                "SELECT 1"
+                [[ctx.user.as(String?)]],
+                "SELECT 1",
               )
             end
 
@@ -2562,8 +1895,8 @@ module Querious
               col = m[1]? || "pg_backend_pid"
               return MetaResult.new(
                 [FieldDescription.new(col, OID_INT4, 1_i16)],
-                [[@pid.to_s.as(String?)]],
-                "SELECT 1"
+                [[ctx.backend_pid.to_s.as(String?)]],
+                "SELECT 1",
               )
             end
 
@@ -2572,7 +1905,7 @@ module Querious
               return MetaResult.new(
                 [FieldDescription.new(col, OID_BOOL, 1_i16)],
                 [["f".as(String?)]],
-                "SELECT 1"
+                "SELECT 1",
               )
             end
 
@@ -2584,13 +1917,13 @@ module Querious
               return MetaResult.new(
                 [FieldDescription.new(col, OID_TEXT, 1_i16)],
                 [[val.as(String?)]],
-                "SELECT 1"
+                "SELECT 1",
               )
             end
 
             if m = /\ASELECT\s+(?:pg_catalog\.)?current_setting\s*\(\s*'([^']+)'(?:\s*,\s*(?:true|false))?\s*\)(?:\s*::\s*([A-Za-z0-9_]+))?(?:\s+AS\s+"?([A-Za-z_][A-Za-z0-9_]*)"?)?\z/i.match(trimmed)
               col = m[3]? || "current_setting"
-              val = lookup_session_param(m[1])
+              val = lookup_session_param(ctx, m[1])
               cast_type = m[2]?.try(&.downcase)
               oid = case cast_type
                     when "int", "int4", "integer" then OID_INT4
@@ -2600,7 +1933,7 @@ module Querious
               return MetaResult.new(
                 [FieldDescription.new(col, oid, 1_i16)],
                 [[val.as(String?)]],
-                "SELECT 1"
+                "SELECT 1",
               )
             end
 
@@ -2609,7 +1942,7 @@ module Querious
               return MetaResult.new(
                 [FieldDescription.new(col, OID_INT4, 1_i16)],
                 [[m[1].as(String?)]],
-                "SELECT 1"
+                "SELECT 1",
               )
             end
           end
@@ -2656,15 +1989,15 @@ module Querious
           end
         end
 
-        private def lookup_session_param(name : String) : String
+        private def lookup_session_param(ctx : ::PgWire::ConnectionContext, name : String) : String
           low = name.downcase
-          @params.each do |k, v|
+          ctx.server_params.each do |k, v|
             return v if k.downcase == low
           end
           ""
         end
 
-        private def set_session_param(name : String, value : String) : Nil
+        private def set_session_param(ctx : ::PgWire::ConnectionContext, name : String, value : String) : Nil
           low = name.downcase
           if low == "statement_timeout"
             if parsed = parse_pg_timeout(value)
@@ -2672,13 +2005,13 @@ module Querious
               @statement_timeout = (server_max && parsed > server_max) ? server_max : parsed
             end
           end
-          @params.each_key do |k|
+          ctx.server_params.each_key do |k|
             if k.downcase == low
-              @params[k] = value
+              ctx.server_params[k] = value
               return
             end
           end
-          @params[low] = value
+          ctx.server_params[low] = value
         end
 
         private def parse_pg_timeout(value : String) : Time::Span?
@@ -2695,81 +2028,45 @@ module Querious
           end
         end
 
-        private def decode_param_value(raw : Bytes, format_code : Int16, oid : Int32) : String
-          return String.new(raw) if format_code == 0_i16
+        private def with_pg_errors(&)
+          yield
+        rescue ex : IO::Error | ::PgWire::ProtocolError | ::PgWire::QueryError
+          raise ex
+        rescue ex
+          raise ::PgWire::QueryError.new("ERROR", sqlstate_for(ex), ex.message || ex.class.name)
+        end
 
-          # Binary format decoding for common PostgreSQL types
-          case oid
-          when OID_BOOL
-            raw.size >= 1 && raw[0] != 0_u8 ? "true" : "false"
-          when OID_INT2
-            IO::ByteFormat::BigEndian.decode(Int16, raw).to_s
-          when OID_INT4
-            IO::ByteFormat::BigEndian.decode(Int32, raw).to_s
-          when OID_INT8
-            IO::ByteFormat::BigEndian.decode(Int64, raw).to_s
-          when OID_FLOAT4
-            IO::ByteFormat::BigEndian.decode(Float32, raw).to_s
-          when OID_FLOAT8
-            IO::ByteFormat::BigEndian.decode(Float64, raw).to_s
+        private def sqlstate_for(ex : Exception) : String
+          case ex
+          when QueryTimeoutError, QueryCancelledError
+            "57014"
+          when Security::QuotaExceededError, ScanLimitError
+            "53300"
+          when MemoryLimitError
+            "53200"
+          when Security::AuthorizationError
+            "42501"
+          when Security::AuthenticationError
+            "28P01"
+          when SqlParser::ParseError
+            "42601"
+          when SchemaError
+            (ex.message || "").includes?("Table ") ? "42P01" : "42000"
           else
-            String.new(raw)
+            "42000"
           end
         end
 
-        private def handle_extended_error(ex : Exception) : Nil
-          @in_error_state = true
-          send_exception_error(ex)
-        end
-
-        private def send_exception_error(ex : Exception) : Nil
-          sqlstate = case ex
-                     when QueryTimeoutError, QueryCancelledError
-                       "57014"
-                     when Security::QuotaExceededError, ScanLimitError
-                       "53300"
-                     when MemoryLimitError
-                       "53200"
-                     when Security::AuthorizationError
-                       "42501"
-                     when Security::AuthenticationError
-                       "28P01"
-                     when SqlParser::ParseError
-                       "42601"
-                     when SchemaError
-                       (ex.message || "").includes?("Table ") ? "42P01" : "42000"
-                     else
-                       "42000"
-                     end
-          send_error(ex.message || ex.class.name, sqlstate)
-        end
-
-        private def send_error(message : String, sqlstate : String) : Nil
-          Wire.write_error_response(@socket, message, sqlstate)
-        end
-
         private def release_all_portals : Nil
-          @portals.each_value(&.release)
-          @portals.clear
+          @portal_states.each_value(&.release)
+          @portal_states.clear
         end
       end
     end
 
-    # Lightweight PostgreSQL Wire Protocol v3.0 TCP client for testing and Crystal consumers.
+    # Backwards-compatible PostgreSQL Wire Protocol v3.0 TCP/TLS client backed by `::PgWire::Client`.
     class WireClient
-      getter server_params : Hash(String, String)
-      getter backend_pid : Int32 = 0
-      getter backend_secret_key : Int32 = 0
-      getter? ssl_rejected : Bool = false
-      getter? ssl_active : Bool = false
-      getter last_fields : Array(FieldDescription)
-      getter last_command_tag : String = ""
-      getter last_param_oids : Array(Int32)
-      getter ready_status : Char = 'I'
-
-      @raw_socket : TCPSocket
-      @socket : IO
-      @read_buf = Bytes.new(8192)
+      getter client : ::PgWire::Client
 
       def self.connect(
         host : String,
@@ -2782,13 +2079,25 @@ module Querious
         ssl_context : OpenSSL::SSL::Context::Client? = nil,
         tenant_id : String? = nil,
       ) : WireClient
-        socket = TCPSocket.new(host, port)
-        begin
-          new(socket, user, database, password, ssl_negotiate, application_name, ssl_context, tenant_id)
-        rescue ex
-          socket.close rescue nil
-          raise ex
+        ssl_mode = ssl_negotiate ? ::PgWire::Client::SslMode::Prefer : ::PgWire::Client::SslMode::Disable
+        startup_params = tenant_id ? {"tenant_id" => tenant_id} : nil
+        pg_client = wrap_errors do
+          ::PgWire::Client.connect(
+            host: host,
+            port: port,
+            user: user,
+            database: database,
+            password: password,
+            ssl_mode: ssl_mode,
+            ssl_context: ssl_context,
+            application_name: application_name,
+            startup_params: startup_params,
+          )
         end
+        new(pg_client)
+      end
+
+      def initialize(@client : ::PgWire::Client)
       end
 
       def initialize(
@@ -2801,101 +2110,65 @@ module Querious
         ssl_context : OpenSSL::SSL::Context::Client? = nil,
         tenant_id : String? = nil,
       )
-        @raw_socket = raw_socket
-        @raw_socket.tcp_nodelay = true
-        @raw_socket.sync = false
-        @raw_socket.buffer_size = 65_536
-        @socket = raw_socket
-        @server_params = {} of String => String
-        @last_fields = [] of FieldDescription
-        @last_param_oids = [] of Int32
-
-        if ssl_negotiate
-          @socket.write_bytes(8_i32, IO::ByteFormat::BigEndian)
-          @socket.write_bytes(SSL_REQUEST_CODE, IO::ByteFormat::BigEndian)
-          @socket.flush
-          reply = @socket.read_byte || raise IO::EOFError.new("Server closed connection during SSLRequest")
-          if reply == 'N'.ord.to_u8
-            @ssl_rejected = true
-          elsif reply == 'S'.ord.to_u8
-            ctx = ssl_context || OpenSSL::SSL::Context::Client.new
-            ssl = OpenSSL::SSL::Socket::Client.new(@raw_socket, ctx, sync_close: true)
-            ssl.sync = false
-            ssl.buffer_size = 65_536
-            @socket = ssl
-            @ssl_active = true
-          else
-            raise Error.new("Unexpected SSLRequest reply byte: #{reply.chr.inspect}")
-          end
+        ssl_mode = ssl_negotiate ? ::PgWire::Client::SslMode::Prefer : ::PgWire::Client::SslMode::Disable
+        startup_params = tenant_id ? {"tenant_id" => tenant_id} : nil
+        @client = WireClient.wrap_errors do
+          ::PgWire::Client.new(
+            raw_socket: raw_socket,
+            user: user,
+            database: database,
+            password: password,
+            ssl_mode: ssl_mode,
+            ssl_context: ssl_context,
+            application_name: application_name,
+            startup_params: startup_params,
+          )
         end
+      end
 
-        # Send StartupMessage (protocol v3.0)
-        body = IO::Memory.new
-        body.write_bytes(PROTOCOL_VERSION_3, IO::ByteFormat::BigEndian)
-        Wire.write_cstring(body, "user")
-        Wire.write_cstring(body, user)
-        Wire.write_cstring(body, "database")
-        Wire.write_cstring(body, database)
-        Wire.write_cstring(body, "application_name")
-        Wire.write_cstring(body, application_name)
-        if tid = tenant_id
-          Wire.write_cstring(body, "tenant_id")
-          Wire.write_cstring(body, tid)
-        end
-        body.write_byte(0_u8)
+      def server_params : Hash(String, String)
+        @client.server_params
+      end
 
-        slice = body.to_slice
-        @socket.write_bytes((slice.size + 4).to_i32, IO::ByteFormat::BigEndian)
-        @socket.write(slice)
-        @socket.flush
+      def backend_pid : Int32
+        @client.backend_pid
+      end
 
-        # Consume startup handshake until ReadyForQuery ('Z')
-        loop do
-          msg = Wire.read_typed_message(@socket) || raise IO::EOFError.new("Server closed during startup")
-          msg_type, payload = msg
-          case msg_type
-          when 'R'
-            auth_code = IO::ByteFormat::BigEndian.decode(Int32, payload[0, 4])
-            case auth_code
-            when AUTH_OK
-              # authenticated
-            when AUTH_CLEARTEXT_PASSWORD
-              Wire.write_message(@socket, 'p') do |buf|
-                Wire.write_cstring(buf, password || "")
-              end
-              @socket.flush
-            else
-              raise Error.new("Unsupported PostgreSQL authentication code: #{auth_code}")
-            end
-          when 'S'
-            r = IO::Memory.new(payload, writable: false)
-            k = Wire.read_cstring(r)
-            v = Wire.read_cstring(r)
-            @server_params[k] = v
-          when 'K'
-            r = IO::Memory.new(payload, writable: false)
-            @backend_pid = r.read_bytes(Int32, IO::ByteFormat::BigEndian)
-            @backend_secret_key = r.read_bytes(Int32, IO::ByteFormat::BigEndian)
-          when 'E'
-            raise Wire.parse_error_response(payload)
-          when 'Z'
-            @ready_status = payload.empty? ? 'I' : payload[0].chr
-            break
-          end
-        end
+      def backend_secret_key : Int32
+        @client.backend_secret_key
+      end
+
+      def ssl_rejected? : Bool
+        @client.ssl_rejected?
+      end
+
+      def ssl_active? : Bool
+        @client.ssl_active?
+      end
+
+      def last_fields : Array(FieldDescription)
+        @client.last_fields
+      end
+
+      def last_command_tag : String
+        @client.last_command_tag
+      end
+
+      def last_param_oids : Array(Int32)
+        @client.last_param_oids
+      end
+
+      def ready_status : Char
+        @client.ready_status.to_char
+      end
+
+      def cancel : Nil
+        @client.cancel
       end
 
       # Executes a Simple Query (`'Q'`) and returns `{column_names, rows}`.
       def simple_query(sql : String) : {Array(String), Array(Array(String?))}
-        sql_bytes = sql.to_slice
-        hdr = uninitialized UInt8[5]
-        hdr[0] = 'Q'.ord.to_u8
-        IO::ByteFormat::BigEndian.encode((sql_bytes.size + 5).to_i32, hdr.to_slice[1, 4])
-        @socket.write(hdr.to_slice)
-        @socket.write(sql_bytes)
-        @socket.write_byte(0_u8)
-        @socket.flush
-        collect_until_ready
+        WireClient.wrap_errors { @client.simple_query_strings(sql) }
       end
 
       # Executes a full Extended Query cycle (`Parse` -> `Bind` -> `Describe` -> `Execute`
@@ -2910,17 +2183,19 @@ module Querious
         describe_target : Char = 'P',
         close_after : Bool = true,
       ) : {Array(String), Array(Array(String?))}
-        send_parse(statement_name, sql, param_oids)
-        send_bind(portal_name, statement_name, params)
-        send_describe(describe_target, describe_target == 'S' ? statement_name : portal_name)
-        send_execute(portal_name, max_rows)
-        if close_after
-          send_close('P', portal_name)
-          send_close('S', statement_name)
+        res = WireClient.wrap_errors do
+          @client.extended_query(
+            sql: sql,
+            params: params,
+            param_oids: param_oids,
+            statement_name: statement_name,
+            portal_name: portal_name,
+            max_rows: max_rows,
+            describe_target: describe_target,
+            close_after: close_after,
+          )
         end
-        send_sync
-        @socket.flush
-        collect_until_ready
+        {res.column_names, res.string_rows}
       end
 
       def send_parse(
@@ -2928,12 +2203,7 @@ module Querious
         sql : String,
         param_oids : Array(Int32) = [] of Int32,
       ) : Nil
-        Wire.write_message(@socket, 'P') do |buf|
-          Wire.write_cstring(buf, statement_name)
-          Wire.write_cstring(buf, sql)
-          buf.write_bytes(param_oids.size.to_i16, IO::ByteFormat::BigEndian)
-          param_oids.each { |oid| buf.write_bytes(oid, IO::ByteFormat::BigEndian) }
-        end
+        @client.send_parse(statement_name, sql, param_oids)
       end
 
       def send_bind(
@@ -2943,113 +2213,60 @@ module Querious
         param_formats : Array(Int16) = [] of Int16,
         result_formats : Array(Int16) = [] of Int16,
       ) : Nil
-        Wire.write_message(@socket, 'B') do |buf|
-          Wire.write_cstring(buf, portal_name)
-          Wire.write_cstring(buf, statement_name)
-          buf.write_bytes(param_formats.size.to_i16, IO::ByteFormat::BigEndian)
-          param_formats.each { |f| buf.write_bytes(f, IO::ByteFormat::BigEndian) }
-          buf.write_bytes(params.size.to_i16, IO::ByteFormat::BigEndian)
-          params.each do |val|
-            if val.nil?
-              buf.write_bytes(-1_i32, IO::ByteFormat::BigEndian)
-            else
-              slice = val.to_slice
-              buf.write_bytes(slice.size.to_i32, IO::ByteFormat::BigEndian)
-              buf.write(slice)
-            end
-          end
-          buf.write_bytes(result_formats.size.to_i16, IO::ByteFormat::BigEndian)
-          result_formats.each { |f| buf.write_bytes(f, IO::ByteFormat::BigEndian) }
-        end
+        raw = params.map { |p| p ? p.to_slice : nil }
+        pf = param_formats.map { |f| ::PgWire::FormatCode.from_i16(f) }
+        rf = result_formats.map { |f| ::PgWire::FormatCode.from_i16(f) }
+        @client.send_bind(portal_name, statement_name, raw, pf, rf)
       end
 
       def send_describe(target_type : Char, name : String) : Nil
-        Wire.write_message(@socket, 'D') do |buf|
-          buf.write_byte(target_type.ord.to_u8)
-          Wire.write_cstring(buf, name)
-        end
+        @client.send_describe(target_type, name)
       end
 
       def send_execute(portal_name : String, max_rows : Int32 = 0) : Nil
-        Wire.write_message(@socket, 'E') do |buf|
-          Wire.write_cstring(buf, portal_name)
-          buf.write_bytes(max_rows, IO::ByteFormat::BigEndian)
-        end
+        @client.send_execute(portal_name, max_rows)
       end
 
       def send_close(target_type : Char, name : String) : Nil
-        Wire.write_message(@socket, 'C') do |buf|
-          buf.write_byte(target_type.ord.to_u8)
-          Wire.write_cstring(buf, name)
-        end
+        @client.send_close(target_type, name)
       end
 
       def send_flush : Nil
-        Wire.write_message(@socket, 'H')
-        @socket.flush
+        @client.send_flush
       end
 
       def send_sync : Nil
-        Wire.write_message(@socket, 'S')
+        @client.send_sync
       end
 
       def flush : Nil
-        @socket.flush
+        @client.flush
       end
 
       def read_message : {Char, Bytes}?
-        Wire.read_typed_message(@socket)
+        @client.read_message
+      end
+
+      def copy_in(sql : String, &block : ::PgWire::CopyOutWriter ->) : String
+        WireClient.wrap_errors { @client.copy_in(sql, &block) }
+      end
+
+      def copy_out(sql : String, &block : Bytes ->) : String
+        WireClient.wrap_errors { @client.copy_out(sql, &block) }
       end
 
       def close : Nil
-        begin
-          Wire.write_message(@socket, 'X')
-          @socket.flush
-        rescue
-        ensure
-          @socket.close rescue nil
-        end
+        @client.close
       end
 
-      private def collect_until_ready : {Array(String), Array(Array(String?))}
-        columns = [] of String
-        rows = [] of Array(String?)
-        @last_fields = [] of FieldDescription
-        @last_command_tag = ""
-        captured_error : QueryError? = nil
-
-        loop do
-          msg = Wire.read_typed_message_into(@socket, @read_buf) || raise IO::EOFError.new("Server closed connection")
-          msg_type, payload, @read_buf = msg
-          case msg_type
-          when 'T'
-            @last_fields = Wire.parse_row_description(payload)
-            columns = @last_fields.map(&.name)
-          when 't'
-            @last_param_oids = Wire.parse_parameter_description(payload)
-          when 'n'
-            @last_fields = [] of FieldDescription
-            columns = [] of String
-          when 'D'
-            rows << Wire.parse_data_row(payload)
-          when 'C'
-            @last_command_tag = Wire.read_cstring(IO::Memory.new(payload, writable: false))
-          when 'I'
-            @last_command_tag = ""
-          when '1', '2', '3', 's'
-            # ParseComplete, BindComplete, CloseComplete, PortalSuspended
-          when 'E'
-            captured_error ||= Wire.parse_error_response(payload)
-          when 'Z'
-            @ready_status = payload.empty? ? 'I' : payload[0].chr
-            break
-          end
-        end
-
-        if err = captured_error
-          raise err
-        end
-        {columns, rows}
+      protected def self.wrap_errors(&)
+        yield
+      rescue ex : ::PgWire::QueryError
+        raise QueryError.new(ex.severity, ex.sqlstate, ex.server_message)
+      rescue ex : ::PgWire::AuthError
+        raise QueryError.new("FATAL", ex.sqlstate, ex.message || "authentication failed")
+      rescue ex : ::PgWire::ProtocolError
+        raise Querious::Error.new(ex.message || "PostgreSQL protocol error")
       end
     end
   end

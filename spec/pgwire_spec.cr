@@ -66,7 +66,7 @@ describe "Querious PostgreSQL Wire Protocol v3 Server & Client (Querious::PG)" d
           Querious::PG::WireClient.connect("127.0.0.1", server.port, user: "bob", password: "wrong-password")
         end
         err.sqlstate.should eq("28P01")
-        err.severity.should eq("ERROR")
+        err.severity.should eq("FATAL")
 
         client = Querious::PG::WireClient.connect("127.0.0.1", server.port, user: "bob", password: "s3cr3t-password")
         begin
@@ -563,6 +563,53 @@ describe "Querious PostgreSQL Wire Protocol v3 Server & Client (Querious::PG)" d
         end
       ensure
         server.stop
+        table.release
+      end
+    end
+  end
+
+  it "supports delegated PgWire authenticators (SCRAM-SHA-256 and MD5) seamlessly via Querious::PG::Server and WireClient" do
+    with_checked_pool do |pool|
+      session, table = build_pg_test_session(pool)
+
+      scram_auth = PgWire::ScramSha256Authenticator.new({"alice" => "scram-secret"})
+      scram_server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0, authenticator: scram_auth)
+      scram_server.start
+      begin
+        err = expect_raises(Querious::PG::QueryError) do
+          Querious::PG::WireClient.connect("127.0.0.1", scram_server.port, user: "alice", password: "wrong")
+        end
+        err.sqlstate.should eq("28P01")
+
+        client = Querious::PG::WireClient.connect("127.0.0.1", scram_server.port, user: "alice", password: "scram-secret")
+        begin
+          _, rows = client.simple_query("SELECT COUNT(*) FROM items")
+          rows.should eq([["5"]])
+        ensure
+          client.close
+        end
+      ensure
+        scram_server.stop
+      end
+
+      md5_auth = PgWire::Md5Authenticator.new({"bob" => "md5-secret"})
+      md5_server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0, authenticator: md5_auth)
+      md5_server.start
+      begin
+        err = expect_raises(Querious::PG::QueryError) do
+          Querious::PG::WireClient.connect("127.0.0.1", md5_server.port, user: "bob", password: "wrong")
+        end
+        err.sqlstate.should eq("28P01")
+
+        client = Querious::PG::WireClient.connect("127.0.0.1", md5_server.port, user: "bob", password: "md5-secret")
+        begin
+          _, rows = client.simple_query("SELECT COUNT(*) FROM items")
+          rows.should eq([["5"]])
+        ensure
+          client.close
+        end
+      ensure
+        md5_server.stop
         table.release
       end
     end
