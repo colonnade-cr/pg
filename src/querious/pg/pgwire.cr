@@ -26,6 +26,22 @@ struct ::PgWire::FieldDescription
 end
 
 module Querious
+  # Pure-Crystal PostgreSQL Wire Protocol v3.0 server (`Server`), wire client
+  # (`WireClient`), Arrow-to-DataRow codec helpers (`Wire`), and dynamic
+  # `pg_catalog` / `information_schema` layer (`PgCatalog`), built on `Qard/pgwire.cr`.
+  #
+  # ```
+  # require "querious-pg"
+  #
+  # session = Querious::Session.new
+  # server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 5433)
+  # server.start
+  #
+  # client = Querious::PG::WireClient.connect("127.0.0.1", server.port, ssl_negotiate: false)
+  # cols, rows = client.simple_query("SELECT 1 + 1 AS two")
+  # client.close
+  # server.stop
+  # ```
   module PG
     # PostgreSQL wire protocol v3.0 startup / request codes (delegated to `PgWire`).
     PROTOCOL_VERSION_3  = ::PgWire::PROTOCOL_VERSION_3
@@ -941,6 +957,20 @@ module Querious
 
     # Multi-fiber PostgreSQL Wire Protocol v3.0 TCP/TLS server backed by a `Querious::Session`
     # and powered by `::PgWire::Server`.
+    #
+    # Automatically registers `PgCatalog` (`pg_catalog` and `information_schema`) on
+    # `session`, and supports Simple Query, Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`),
+    # TLS negotiation (including hot-reloadable TLS via `ReloadableTlsContext`),
+    # multi-tenant `SessionProvider` / `QueryExecutor` hooks, and `querious-metrics`
+    # `AuthProvider`, `QuotaEnforcer`, and `UsageMeter`.
+    #
+    # ```
+    # session = Querious::Session.new
+    # server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
+    # server.start
+    # puts "Listening on port #{server.port}"
+    # server.stop
+    # ```
     class Server
       alias SessionProvider = Proc(Querious::Security::TenantContext?, Querious::Session)
       alias QueryExecutor = Proc(String, Querious::Security::TenantContext?, Querious::CancellationToken, Querious::RecordBatchStream)
@@ -1032,22 +1062,27 @@ module Querious
         @pgwire_server.ssl_context = ctx
       end
 
+      # Returns `true` while the server accept loop is active.
       def running? : Bool
         @pgwire_server.running?
       end
 
+      # Returns the number of currently active client connections.
       def active_connections_count : Int32
         @pgwire_server.active_connections_count
       end
 
+      # Binds the listener socket and starts accepting PostgreSQL client connections.
       def start : Nil
         @pgwire_server.start
       end
 
+      # Stops accepting new connections and closes the server listener.
       def stop : Nil
         @pgwire_server.stop
       end
 
+      # Gracefully shuts down the server, draining active connections.
       def shutdown : Nil
         @pgwire_server.shutdown
       end
@@ -2065,9 +2100,17 @@ module Querious
     end
 
     # Backwards-compatible PostgreSQL Wire Protocol v3.0 TCP/TLS client backed by `::PgWire::Client`.
+    #
+    # ```
+    # client = Querious::PG::WireClient.connect("127.0.0.1", 5433, ssl_negotiate: false)
+    # cols, rows = client.simple_query("SELECT 42 AS answer")
+    # client.close
+    # ```
     class WireClient
       getter client : ::PgWire::Client
 
+      # Connects to a PostgreSQL v3 server at `host:port`, performs startup and
+      # optional SSL/password negotiation, and returns a ready `WireClient`.
       def self.connect(
         host : String,
         port : Int32,

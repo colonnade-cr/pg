@@ -12,6 +12,13 @@ module Querious
     # scan using `Querious::Metrics::VirtualTableExec` (allocating directly from
     # the query's `TaskContext#memory_pool` with zero static off-GC buffers),
     # so tables registered after startup or per-tenant sessions appear immediately.
+    #
+    # ```
+    # session = Querious::Session.new
+    # Querious::PG::PgCatalog.register(session)
+    # batches = session.collect(session.sql("SELECT schemaname, tablename FROM pg_catalog.pg_tables"))
+    # batches.each(&.release)
+    # ```
     module PgCatalog
       SYSTEM_SCHEMAS = {"information_schema", "pg_catalog"}
 
