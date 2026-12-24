@@ -20,13 +20,19 @@ module Querious
     # batches.each(&.release)
     # ```
     module PgCatalog
+      # Built-in PostgreSQL virtual system schema names.
       SYSTEM_SCHEMAS = {"information_schema", "pg_catalog"}
 
-      PG_CATALOG_OID         =    11_i32
-      PUBLIC_SCHEMA_OID      =  2200_i32
+      # Built-in PostgreSQL namespace OID for `pg_catalog` (`11`).
+      PG_CATALOG_OID = 11_i32
+      # Built-in PostgreSQL namespace OID for `public` (`2200`).
+      PUBLIC_SCHEMA_OID = 2200_i32
+      # Built-in PostgreSQL namespace OID for `information_schema` (`13181`).
       INFORMATION_SCHEMA_OID = 13181_i32
-      DEFAULT_OWNER_OID      =    10_i32
-      DEFAULT_DATABASE_OID   = 16384_i32
+      # Default PostgreSQL role OID used for virtual catalog owners (`10`).
+      DEFAULT_OWNER_OID = 10_i32
+      # Default PostgreSQL database OID used in `pg_catalog.pg_database` (`16384`).
+      DEFAULT_DATABASE_OID = 16384_i32
 
       # Standard PostgreSQL built-in type rows for `pg_catalog.pg_type`:
       # `{oid, typname, typnamespace, typlen, typtype}`
@@ -81,6 +87,7 @@ module Querious
         register_helper_udfs(session, owner)
       end
 
+      # Returns `true` if `name` is one of the virtual system schemas (`information_schema` or `pg_catalog`).
       def self.system_schema?(name : String) : Bool
         SYSTEM_SCHEMAS.includes?(name.downcase)
       end
@@ -99,6 +106,10 @@ module Querious
 
       # Deterministic PostgreSQL relation OID for `(schema_name, table_name)` so
       # `pg_class.oid` and `pg_attribute.attrelid` join consistently across scans.
+      #
+      # ```
+      # oid = Querious::PG::PgCatalog.table_oid("public", "events")
+      # ```
       def self.table_oid(schema_name : String, table_name : String) : Int32
         100_000_i32 + (fnv1a_32("#{schema_name}.#{table_name}") % 1_000_000_000_u32).to_i32
       end
@@ -247,6 +258,12 @@ module Querious
       # - `COLLATE pg_catalog.default` / `COLLATE "default"` -> stripped
       # - `pg_catalog.<udf>(` -> `<udf>(` for registered catalog helper UDFs
       # - `::pg_catalog.regtype` / `::regclass` -> `::text`
+      #
+      # ```
+      # sql = Querious::PG::PgCatalog.normalize_pg_sql(
+      #   "SELECT n.nspname FROM pg_catalog.pg_namespace n WHERE n.nspname !~ '^pg_'"
+      # )
+      # ```
       def self.normalize_pg_sql(sql : String) : String
         result = sql
 
@@ -311,16 +328,20 @@ module Querious
         result
       end
 
+      # :nodoc:
       FAST_CATALOG_QUERY_RE = /\ASELECT\s+(\*|[A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)\s+FROM\s+(information_schema\.tables|pg_catalog\.pg_tables|information_schema\.schemata|pg_catalog\.pg_namespace)(?:\s+WHERE\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*'((?:[^']|'')*)')?(?:\s+ORDER\s+BY\s+([A-Za-z_][A-Za-z0-9_]*(?:\s+(?:ASC|DESC))?(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:ASC|DESC))?)*))?\s*;?\z/i
 
+      # :nodoc:
       INFO_TABLES_COLS = {
         "table_catalog" => {0, OID_TEXT},
         "table_schema"  => {1, OID_TEXT},
         "table_name"    => {2, OID_TEXT},
         "table_type"    => {3, OID_TEXT},
       }
+      # :nodoc:
       INFO_TABLES_ALL = ["table_catalog", "table_schema", "table_name", "table_type"]
 
+      # :nodoc:
       PG_TABLES_COLS = {
         "schemaname"  => {0, OID_TEXT},
         "tablename"   => {1, OID_TEXT},
@@ -331,20 +352,25 @@ module Querious
         "hastriggers" => {6, OID_BOOL},
         "rowsecurity" => {7, OID_BOOL},
       }
+      # :nodoc:
       PG_TABLES_ALL = ["schemaname", "tablename", "tableowner", "tablespace", "hasindexes", "hasrules", "hastriggers", "rowsecurity"]
 
+      # :nodoc:
       INFO_SCHEMATA_COLS = {
         "catalog_name" => {0, OID_TEXT},
         "schema_name"  => {1, OID_TEXT},
         "schema_owner" => {2, OID_TEXT},
       }
+      # :nodoc:
       INFO_SCHEMATA_ALL = ["catalog_name", "schema_name", "schema_owner"]
 
+      # :nodoc:
       PG_NAMESPACE_COLS = {
         "oid"      => {0, OID_INT4},
         "nspname"  => {1, OID_TEXT},
         "nspowner" => {2, OID_INT4},
       }
+      # :nodoc:
       PG_NAMESPACE_ALL = ["oid", "nspname", "nspowner"]
 
       # Fast zero-fiber live catalog evaluation for simple single-table introspection
@@ -746,6 +772,7 @@ module Querious
       class InformationSchemaTablesTable
         include TableProvider
 
+        # Arrow schema for `information_schema.tables`.
         SCHEMA = Arrow::Schema.new([
           Arrow::Field.new("table_catalog", Arrow::DataType.utf8_view, nullable: false),
           Arrow::Field.new("table_schema", Arrow::DataType.utf8_view, nullable: false),
@@ -756,17 +783,21 @@ module Querious
         @session : Session
         @database_name : String
 
+        # Creates a virtual `information_schema.tables` provider backed by `session`.
         def initialize(@session : Session, @database_name : String)
         end
 
+        # Returns `SCHEMA`.
         def schema : Arrow::Schema
           SCHEMA
         end
 
+        # Always returns `Boundedness::Bounded`.
         def boundedness : Boundedness
           Boundedness::Bounded
         end
 
+        # Dynamically scans all schemas and tables registered on the session's default catalog.
         def scan(
           projection : Array(Int32)?,
           filters : Array(LogicalExpr),
@@ -808,6 +839,7 @@ module Querious
       class InformationSchemaColumnsTable
         include TableProvider
 
+        # Arrow schema for `information_schema.columns`.
         SCHEMA = Arrow::Schema.new([
           Arrow::Field.new("table_catalog", Arrow::DataType.utf8_view, nullable: false),
           Arrow::Field.new("table_schema", Arrow::DataType.utf8_view, nullable: false),
@@ -822,17 +854,21 @@ module Querious
         @session : Session
         @database_name : String
 
+        # Creates a virtual `information_schema.columns` provider backed by `session`.
         def initialize(@session : Session, @database_name : String)
         end
 
+        # Returns `SCHEMA`.
         def schema : Arrow::Schema
           SCHEMA
         end
 
+        # Always returns `Boundedness::Bounded`.
         def boundedness : Boundedness
           Boundedness::Bounded
         end
 
+        # Dynamically scans column metadata for all tables in the session's default catalog.
         def scan(
           projection : Array(Int32)?,
           filters : Array(LogicalExpr),
@@ -895,6 +931,7 @@ module Querious
       class InformationSchemaSchemataTable
         include TableProvider
 
+        # Arrow schema for `information_schema.schemata`.
         SCHEMA = Arrow::Schema.new([
           Arrow::Field.new("catalog_name", Arrow::DataType.utf8_view, nullable: false),
           Arrow::Field.new("schema_name", Arrow::DataType.utf8_view, nullable: false),
@@ -905,17 +942,21 @@ module Querious
         @database_name : String
         @owner : String
 
+        # Creates a virtual `information_schema.schemata` provider backed by `session`.
         def initialize(@session : Session, @database_name : String, @owner : String)
         end
 
+        # Returns `SCHEMA`.
         def schema : Arrow::Schema
           SCHEMA
         end
 
+        # Always returns `Boundedness::Bounded`.
         def boundedness : Boundedness
           Boundedness::Bounded
         end
 
+        # Dynamically scans all schemas registered on the session's default catalog.
         def scan(
           projection : Array(Int32)?,
           filters : Array(LogicalExpr),
@@ -950,6 +991,7 @@ module Querious
       class PgTablesTable
         include TableProvider
 
+        # Arrow schema for `pg_catalog.pg_tables`.
         SCHEMA = Arrow::Schema.new([
           Arrow::Field.new("schemaname", Arrow::DataType.utf8_view, nullable: false),
           Arrow::Field.new("tablename", Arrow::DataType.utf8_view, nullable: false),
@@ -964,17 +1006,21 @@ module Querious
         @session : Session
         @owner : String
 
+        # Creates a virtual `pg_catalog.pg_tables` provider backed by `session`.
         def initialize(@session : Session, @owner : String)
         end
 
+        # Returns `SCHEMA`.
         def schema : Arrow::Schema
           SCHEMA
         end
 
+        # Always returns `Boundedness::Bounded`.
         def boundedness : Boundedness
           Boundedness::Bounded
         end
 
+        # Dynamically scans user (non-system) tables registered on the session's default catalog.
         def scan(
           projection : Array(Int32)?,
           filters : Array(LogicalExpr),
@@ -1024,6 +1070,7 @@ module Querious
       class PgNamespaceTable
         include TableProvider
 
+        # Arrow schema for `pg_catalog.pg_namespace`.
         SCHEMA = Arrow::Schema.new([
           Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
           Arrow::Field.new("nspname", Arrow::DataType.utf8_view, nullable: false),
@@ -1032,17 +1079,21 @@ module Querious
 
         @session : Session
 
+        # Creates a virtual `pg_catalog.pg_namespace` provider backed by `session`.
         def initialize(@session : Session)
         end
 
+        # Returns `SCHEMA`.
         def schema : Arrow::Schema
           SCHEMA
         end
 
+        # Always returns `Boundedness::Bounded`.
         def boundedness : Boundedness
           Boundedness::Bounded
         end
 
+        # Dynamically scans schema namespaces and their deterministic PostgreSQL OIDs.
         def scan(
           projection : Array(Int32)?,
           filters : Array(LogicalExpr),
@@ -1074,6 +1125,7 @@ module Querious
       class PgClassTable
         include TableProvider
 
+        # Arrow schema for `pg_catalog.pg_class`.
         SCHEMA = Arrow::Schema.new([
           Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
           Arrow::Field.new("relname", Arrow::DataType.utf8_view, nullable: false),
@@ -1098,17 +1150,21 @@ module Querious
 
         @session : Session
 
+        # Creates a virtual `pg_catalog.pg_class` provider backed by `session`.
         def initialize(@session : Session)
         end
 
+        # Returns `SCHEMA`.
         def schema : Arrow::Schema
           SCHEMA
         end
 
+        # Always returns `Boundedness::Bounded`.
         def boundedness : Boundedness
           Boundedness::Bounded
         end
 
+        # Dynamically scans all relations (tables and views) in the session's default catalog.
         def scan(
           projection : Array(Int32)?,
           filters : Array(LogicalExpr),
@@ -1173,6 +1229,7 @@ module Querious
       class PgAttributeTable
         include TableProvider
 
+        # Arrow schema for `pg_catalog.pg_attribute`.
         SCHEMA = Arrow::Schema.new([
           Arrow::Field.new("attrelid", Arrow::DataType.int32, nullable: false),
           Arrow::Field.new("attname", Arrow::DataType.utf8_view, nullable: false),
@@ -1192,17 +1249,21 @@ module Querious
 
         @session : Session
 
+        # Creates a virtual `pg_catalog.pg_attribute` provider backed by `session`.
         def initialize(@session : Session)
         end
 
+        # Returns `SCHEMA`.
         def schema : Arrow::Schema
           SCHEMA
         end
 
+        # Always returns `Boundedness::Bounded`.
         def boundedness : Boundedness
           Boundedness::Bounded
         end
 
+        # Dynamically scans column attributes for all tables in the session's default catalog.
         def scan(
           projection : Array(Int32)?,
           filters : Array(LogicalExpr),
@@ -1266,6 +1327,7 @@ module Querious
       class PgTypeTable
         include TableProvider
 
+        # Arrow schema for `pg_catalog.pg_type`.
         SCHEMA = Arrow::Schema.new([
           Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
           Arrow::Field.new("typname", Arrow::DataType.utf8_view, nullable: false),
@@ -1275,14 +1337,17 @@ module Querious
           Arrow::Field.new("typcollation", Arrow::DataType.int32, nullable: false),
         ])
 
+        # Returns `SCHEMA`.
         def schema : Arrow::Schema
           SCHEMA
         end
 
+        # Always returns `Boundedness::Bounded`.
         def boundedness : Boundedness
           Boundedness::Bounded
         end
 
+        # Scans built-in PostgreSQL type rows defined in `PG_TYPES`.
         def scan(
           projection : Array(Int32)?,
           filters : Array(LogicalExpr),
@@ -1310,20 +1375,24 @@ module Querious
       class PgAmTable
         include TableProvider
 
+        # Arrow schema for `pg_catalog.pg_am`.
         SCHEMA = Arrow::Schema.new([
           Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
           Arrow::Field.new("amname", Arrow::DataType.utf8_view, nullable: false),
           Arrow::Field.new("amtype", Arrow::DataType.utf8_view, nullable: false),
         ])
 
+        # Returns `SCHEMA`.
         def schema : Arrow::Schema
           SCHEMA
         end
 
+        # Always returns `Boundedness::Bounded`.
         def boundedness : Boundedness
           Boundedness::Bounded
         end
 
+        # Scans the default `"heap"` table access method entry.
         def scan(
           projection : Array(Int32)?,
           filters : Array(LogicalExpr),
@@ -1348,6 +1417,7 @@ module Querious
       class PgRolesTable
         include TableProvider
 
+        # Arrow schema for `pg_catalog.pg_roles`.
         SCHEMA = Arrow::Schema.new([
           Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
           Arrow::Field.new("rolname", Arrow::DataType.utf8_view, nullable: false),
@@ -1357,17 +1427,21 @@ module Querious
 
         @owner : String
 
+        # Creates a virtual `pg_catalog.pg_roles` provider exposing `owner`.
         def initialize(@owner : String)
         end
 
+        # Returns `SCHEMA`.
         def schema : Arrow::Schema
           SCHEMA
         end
 
+        # Always returns `Boundedness::Bounded`.
         def boundedness : Boundedness
           Boundedness::Bounded
         end
 
+        # Scans the virtual owner role row.
         def scan(
           projection : Array(Int32)?,
           filters : Array(LogicalExpr),
@@ -1394,20 +1468,24 @@ module Querious
       class PgCollationTable
         include TableProvider
 
+        # Arrow schema for `pg_catalog.pg_collation`.
         SCHEMA = Arrow::Schema.new([
           Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
           Arrow::Field.new("collname", Arrow::DataType.utf8_view, nullable: false),
           Arrow::Field.new("collnamespace", Arrow::DataType.int32, nullable: false),
         ])
 
+        # Returns `SCHEMA`.
         def schema : Arrow::Schema
           SCHEMA
         end
 
+        # Always returns `Boundedness::Bounded`.
         def boundedness : Boundedness
           Boundedness::Bounded
         end
 
+        # Scans the `"default"` collation entry.
         def scan(
           projection : Array(Int32)?,
           filters : Array(LogicalExpr),
@@ -1436,17 +1514,21 @@ module Querious
         @name : String
         @schema : Arrow::Schema
 
+        # Creates an empty virtual catalog table named `name` with `schema`.
         def initialize(@name : String, @schema : Arrow::Schema)
         end
 
+        # Returns the table's Arrow schema.
         def schema : Arrow::Schema
           @schema
         end
 
+        # Always returns `Boundedness::Bounded`.
         def boundedness : Boundedness
           Boundedness::Bounded
         end
 
+        # Returns a virtual scan plan that always emits zero rows.
         def scan(
           projection : Array(Int32)?,
           filters : Array(LogicalExpr),
@@ -1460,6 +1542,7 @@ module Querious
       class PgDatabaseTable
         include TableProvider
 
+        # Arrow schema for `pg_catalog.pg_database`.
         SCHEMA = Arrow::Schema.new([
           Arrow::Field.new("oid", Arrow::DataType.int32, nullable: false),
           Arrow::Field.new("datname", Arrow::DataType.utf8_view, nullable: false),
@@ -1468,17 +1551,21 @@ module Querious
 
         @database_name : String
 
+        # Creates a virtual `pg_catalog.pg_database` provider exposing `database_name`.
         def initialize(@database_name : String)
         end
 
+        # Returns `SCHEMA`.
         def schema : Arrow::Schema
           SCHEMA
         end
 
+        # Always returns `Boundedness::Bounded`.
         def boundedness : Boundedness
           Boundedness::Bounded
         end
 
+        # Scans the current database metadata row.
         def scan(
           projection : Array(Int32)?,
           filters : Array(LogicalExpr),
@@ -1504,13 +1591,18 @@ module Querious
       # Virtual SchemaProviders
       # ------------------------------------------------------------------
 
+      # Virtual `SchemaProvider` exposing PostgreSQL `information_schema` tables
+      # (`tables`, `columns`, `schemata`) dynamically from a `Querious::Session`.
       class InformationSchemaProvider
         include SchemaProvider
 
+        # Logical database/catalog name reported in `information_schema` rows.
         getter database_name : String
+        # Owner role name reported in `information_schema.schemata`.
         getter owner : String
         @tables : Hash(String, TableProvider)
 
+        # Creates an `InformationSchemaProvider` backed by `session`.
         def initialize(session : Session, @database_name : String, @owner : String)
           @tables = {
             "tables"   => InformationSchemaTablesTable.new(session, @database_name).as(TableProvider),
@@ -1519,22 +1611,30 @@ module Querious
           }
         end
 
+        # Returns the virtual table names exposed in `information_schema`.
         def table_names : Array(String)
           @tables.keys
         end
 
+        # Looks up a virtual `information_schema` table by case-insensitive `name`.
         def table?(name : String) : TableProvider?
           @tables[name.downcase]?
         end
       end
 
+      # Virtual `SchemaProvider` exposing PostgreSQL `pg_catalog` tables
+      # (`pg_tables`, `pg_namespace`, `pg_class`, `pg_attribute`, `pg_type`, etc.)
+      # dynamically from a `Querious::Session`.
       class PgCatalogSchemaProvider
         include SchemaProvider
 
+        # Logical database name reported in `pg_catalog.pg_database`.
         getter database_name : String
+        # Owner role name reported in `pg_catalog.pg_tables` and `pg_catalog.pg_roles`.
         getter owner : String
         @tables : Hash(String, TableProvider)
 
+        # Creates a `PgCatalogSchemaProvider` backed by `session`.
         def initialize(session : Session, @database_name : String, @owner : String)
           @tables = {
             "pg_tables"    => PgTablesTable.new(session, @owner).as(TableProvider),
@@ -1634,10 +1734,12 @@ module Querious
           }
         end
 
+        # Returns the virtual table names exposed in `pg_catalog`.
         def table_names : Array(String)
           @tables.keys
         end
 
+        # Looks up a virtual `pg_catalog` table by case-insensitive `name`.
         def table?(name : String) : TableProvider?
           @tables[name.downcase]?
         end

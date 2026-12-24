@@ -4,6 +4,8 @@ require "querious-engine"
 require "querious-metrics"
 
 struct ::PgWire::FieldDescription
+  # Builds PostgreSQL `FieldDescription` entries for every field in `schema`,
+  # mapping Arrow types to PostgreSQL OIDs and applying optional `result_formats`.
   def self.from_schema(
     schema : Arrow::Schema,
     result_formats : Array(Int16) | Array(::PgWire::FormatCode) | Nil = nil,
@@ -43,34 +45,54 @@ module Querious
   # server.stop
   # ```
   module PG
-    # PostgreSQL wire protocol v3.0 startup / request codes (delegated to `PgWire`).
-    PROTOCOL_VERSION_3  = ::PgWire::PROTOCOL_VERSION_3
-    SSL_REQUEST_CODE    = ::PgWire::SSL_REQUEST_CODE
+    # PostgreSQL wire protocol v3.0 startup version number (`196608`).
+    PROTOCOL_VERSION_3 = ::PgWire::PROTOCOL_VERSION_3
+    # SSL negotiation startup request code (`80877103`).
+    SSL_REQUEST_CODE = ::PgWire::SSL_REQUEST_CODE
+    # Query cancellation startup request code (`80877102`).
     CANCEL_REQUEST_CODE = ::PgWire::CANCEL_REQUEST_CODE
 
-    # Standard PostgreSQL type OIDs (delegated to `PgWire`).
-    OID_UNKNOWN     = ::PgWire::OID_UNKNOWN
-    OID_BOOL        = ::PgWire::OID_BOOL
-    OID_BYTEA       = ::PgWire::OID_BYTEA
-    OID_INT8        = ::PgWire::OID_INT8
-    OID_INT2        = ::PgWire::OID_INT2
-    OID_INT4        = ::PgWire::OID_INT4
-    OID_TEXT        = ::PgWire::OID_TEXT
-    OID_FLOAT4      = ::PgWire::OID_FLOAT4
-    OID_FLOAT8      = ::PgWire::OID_FLOAT8
-    OID_DATE        = ::PgWire::OID_DATE
-    OID_TIMESTAMP   = ::PgWire::OID_TIMESTAMP
+    # Unspecified PostgreSQL type OID (`0`).
+    OID_UNKNOWN = ::PgWire::OID_UNKNOWN
+    # PostgreSQL `bool` type OID (`16`).
+    OID_BOOL = ::PgWire::OID_BOOL
+    # PostgreSQL `bytea` type OID (`17`).
+    OID_BYTEA = ::PgWire::OID_BYTEA
+    # PostgreSQL `int8` (`bigint`) type OID (`20`).
+    OID_INT8 = ::PgWire::OID_INT8
+    # PostgreSQL `int2` (`smallint`) type OID (`21`).
+    OID_INT2 = ::PgWire::OID_INT2
+    # PostgreSQL `int4` (`integer`) type OID (`23`).
+    OID_INT4 = ::PgWire::OID_INT4
+    # PostgreSQL `text` type OID (`25`).
+    OID_TEXT = ::PgWire::OID_TEXT
+    # PostgreSQL `float4` (`real`) type OID (`700`).
+    OID_FLOAT4 = ::PgWire::OID_FLOAT4
+    # PostgreSQL `float8` (`double precision`) type OID (`701`).
+    OID_FLOAT8 = ::PgWire::OID_FLOAT8
+    # PostgreSQL `date` type OID (`1082`).
+    OID_DATE = ::PgWire::OID_DATE
+    # PostgreSQL `timestamp` (without time zone) type OID (`1114`).
+    OID_TIMESTAMP = ::PgWire::OID_TIMESTAMP
+    # PostgreSQL `timestamptz` (with time zone) type OID (`1184`).
     OID_TIMESTAMPTZ = ::PgWire::OID_TIMESTAMPTZ
-    OID_NUMERIC     = ::PgWire::OID_NUMERIC
+    # PostgreSQL `numeric` type OID (`1700`).
+    OID_NUMERIC = ::PgWire::OID_NUMERIC
 
-    # Authentication message sub-codes (delegated to `PgWire`).
-    AUTH_OK                 = ::PgWire::AUTH_OK
+    # Authentication success sub-code (`0`).
+    AUTH_OK = ::PgWire::AUTH_OK
+    # Cleartext password authentication request sub-code (`3`).
     AUTH_CLEARTEXT_PASSWORD = ::PgWire::AUTH_CLEARTEXT_PASSWORD
 
     # Column description alias backed directly by `::PgWire::FieldDescription`.
     alias FieldDescription = ::PgWire::FieldDescription
 
     # Maps a Querious `Arrow::DataType` to its PostgreSQL wire type OID.
+    #
+    # ```
+    # Querious::PG.type_oid(Arrow::DataType.int64)     # => 20
+    # Querious::PG.type_oid(Arrow::DataType.utf8_view) # => 25
+    # ```
     def self.type_oid(data_type : Arrow::DataType) : Int32
       case data_type.kind
       when .boolean?
@@ -112,10 +134,14 @@ module Querious
 
     # Structured PostgreSQL `ErrorResponse` exception raised by `WireClient`.
     class QueryError < Querious::Error
+      # PostgreSQL error severity (e.g. `"ERROR"` or `"FATAL"`).
       getter severity : String
+      # Five-character SQLSTATE code (e.g. `"42601"` for syntax error).
       getter sqlstate : String
+      # Human-readable error message returned by the server.
       getter server_message : String
 
+      # Creates a `QueryError` from PostgreSQL `ErrorResponse` fields.
       def initialize(@severity : String, @sqlstate : String, @server_message : String)
         super("PG #{@severity} [#{@sqlstate}]: #{@server_message}")
       end
@@ -123,53 +149,83 @@ module Querious
 
     # Thin compatibility facade over `::PgWire::Codec` plus zero-allocation
     # `Arrow::RecordBatch` -> PostgreSQL `DataRow` streaming encoders.
+    #
+    # ```
+    # buf = IO::Memory.new
+    # Querious::PG::Wire.write_command_complete(buf, "SELECT 1")
+    # buf.rewind
+    # tag, payload = Querious::PG::Wire.read_typed_message(buf).not_nil!
+    # tag # => 'C'
+    # ```
     module Wire
       extend self
 
-      MAX_MESSAGE_BYTES    = ::PgWire::Codec::MAX_MESSAGE_BYTES
-      PG_EPOCH_UNIX_DAYS   = ::PgWire::PG_EPOCH_UNIX_DAYS
+      # Maximum permitted wire message payload size in bytes.
+      MAX_MESSAGE_BYTES = ::PgWire::Codec::MAX_MESSAGE_BYTES
+      # Days between the Unix epoch (1970-01-01) and PostgreSQL epoch (2000-01-01).
+      PG_EPOCH_UNIX_DAYS = ::PgWire::PG_EPOCH_UNIX_DAYS
+      # Microseconds between the Unix epoch (1970-01-01) and PostgreSQL epoch (2000-01-01).
       PG_EPOCH_UNIX_MICROS = ::PgWire::PG_EPOCH_UNIX_MICROS
-      NULL_CELL_BYTES      = ::PgWire::Codec::NULL_CELL_BYTES
-      BOOL_TRUE_BYTES      = StaticArray[0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 't'.ord.to_u8]
-      BOOL_FALSE_BYTES     = StaticArray[0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 'f'.ord.to_u8]
-      ZERO_LEN_BYTES       = StaticArray[0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8]
+      # Wire encoding of a `NULL` column value (`-1` big-endian `Int32`).
+      NULL_CELL_BYTES = ::PgWire::Codec::NULL_CELL_BYTES
+      # :nodoc:
+      BOOL_TRUE_BYTES = StaticArray[0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 't'.ord.to_u8]
+      # :nodoc:
+      BOOL_FALSE_BYTES = StaticArray[0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 'f'.ord.to_u8]
+      # :nodoc:
+      ZERO_LEN_BYTES = StaticArray[0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8]
 
+      # Reads a NUL-terminated UTF-8 C string from `io`.
       def read_cstring(io : IO) : String
         ::PgWire::Codec.read_cstring(io)
       end
 
+      # Writes `value` followed by a NUL terminator byte to `io`.
       def write_cstring(io : IO, value : String) : Nil
         ::PgWire::Codec.write_cstring(io, value)
       end
 
+      # Reads an untyped PostgreSQL startup/SSL/cancel packet from `io`, returning
+      # `{code, payload}` or `nil` on clean EOF.
       def read_startup_packet(io : IO) : {Int32, Bytes}?
         ::PgWire::Codec.read_startup_packet(io)
       end
 
+      # Parses NUL-delimited `key => value` startup parameters from `payload`.
       def parse_startup_params(payload : Bytes) : Hash(String, String)
         ::PgWire::Codec.parse_startup_params(payload)
       end
 
+      # Reads a single typed PostgreSQL wire message `{tag, payload}` from `io`,
+      # enforcing `max_message_bytes`, or returns `nil` on EOF.
       def read_typed_message(io : IO, max_message_bytes : Int32 = MAX_MESSAGE_BYTES) : {Char, Bytes}?
         ::PgWire::Codec.read_message(io, max_message_bytes)
       end
 
+      # Reads a typed PostgreSQL wire message from `io` into reusable buffer `scratch`,
+      # returning `{tag, payload_slice, updated_scratch}` or `nil` on EOF.
       def read_typed_message_into(io : IO, scratch : Bytes, max_message_bytes : Int32 = MAX_MESSAGE_BYTES) : {Char, Bytes, Bytes}?
         ::PgWire::Codec.read_message_into(io, scratch, max_message_bytes)
       end
 
+      # Writes a framed PostgreSQL wire message with tag `type` and body `payload` to `io`.
       def write_message(io : IO, type : Char, payload : Bytes = Bytes.empty) : Nil
         ::PgWire::Codec.write_message(io, type, payload)
       end
 
+      # Writes a framed PostgreSQL wire message with tag `type`, yielding a temporary
+      # `IO::Memory` buffer to assemble the payload.
       def write_message(io : IO, type : Char, & : IO::Memory ->) : Nil
         ::PgWire::Codec.write_message(io, type) { |buf| yield buf }
       end
 
+      # Writes a `RowDescription` (`'T'`) message for `fields` to `io`.
       def write_row_description(io : IO, fields : Array(FieldDescription)) : Nil
         ::PgWire::Codec.write_row_description(io, fields)
       end
 
+      # Writes a `RowDescription` (`'T'`) message derived from Arrow `schema` and
+      # optional per-column `result_formats` to `io`.
       def write_row_description(
         io : IO,
         schema : Arrow::Schema,
@@ -178,14 +234,17 @@ module Querious
         ::PgWire::Codec.write_row_description(io, FieldDescription.from_schema(schema, result_formats))
       end
 
+      # Writes a text-encoded `DataRow` (`'D'`) message for nullable string `values` to `io`.
       def write_data_row_strings(io : IO, values : Array(String?)) : Nil
         ::PgWire::Codec.write_data_row_strings(io, values)
       end
 
+      # Writes a `CommandComplete` (`'C'`) message with command `tag` to `io`.
       def write_command_complete(io : IO, tag : String) : Nil
         ::PgWire::Codec.write_command_complete(io, tag)
       end
 
+      # Writes an `ErrorResponse` (`'E'`) message with `message`, `sqlstate`, and `severity` to `io`.
       def write_error_response(
         io : IO,
         message : String,
@@ -195,23 +254,29 @@ module Querious
         ::PgWire::Codec.write_error_response(io, message, sqlstate, severity)
       end
 
+      # Decodes a `RowDescription` (`'T'`) payload into `Array(FieldDescription)`.
       def parse_row_description(payload : Bytes) : Array(FieldDescription)
         ::PgWire::Codec.parse_row_description(payload)
       end
 
+      # Decodes a text `DataRow` (`'D'`) payload into `Array(String?)`.
       def parse_data_row(payload : Bytes) : Array(String?)
         ::PgWire::Codec.parse_data_row_strings(payload)
       end
 
+      # Decodes a `ParameterDescription` (`'t'`) payload into parameter type OIDs.
       def parse_parameter_description(payload : Bytes) : Array(Int32)
         ::PgWire::Codec.parse_parameter_description(payload)
       end
 
+      # Decodes an `ErrorResponse` (`'E'`) payload into a `QueryError`.
       def parse_error_response(payload : Bytes) : QueryError
         err = ::PgWire::Codec.parse_error_response(payload)
         QueryError.new(err.severity, err.sqlstate, err.server_message)
       end
 
+      # Resolves the PostgreSQL format code (`0` = text, `1` = binary) for `col_idx`
+      # from an `Array(Int16)` format specification per PostgreSQL Bind rules.
       @[AlwaysInline]
       def resolve_format_code(result_formats : Array(Int16)?, col_idx : Int32) : Int16
         return 0_i16 unless fmts = result_formats
@@ -220,6 +285,8 @@ module Querious
         col_idx < fmts.size ? fmts[col_idx] : 0_i16
       end
 
+      # Resolves the PostgreSQL format code (`0` = text, `1` = binary) for `col_idx`
+      # from an `Array(::PgWire::FormatCode)` format specification.
       @[AlwaysInline]
       def resolve_format_code(result_formats : Array(::PgWire::FormatCode)?, col_idx : Int32) : Int16
         ::PgWire::Codec.resolve_format_code(result_formats, col_idx).value
@@ -697,16 +764,31 @@ module Querious
     end
 
     # Lexical SQL helpers for `$1`, `$2`, ... parameter substitution.
+    #
+    # ```
+    # sql = Querious::PG::SqlParams.substitute(
+    #   "SELECT * FROM users WHERE id = $1 AND name = $2",
+    #   ["42", "Alice"],
+    #   [Querious::PG::OID_INT8, Querious::PG::OID_TEXT],
+    # )
+    # sql # => "SELECT * FROM users WHERE id = 42 AND name = 'Alice'"
+    # ```
     module SqlParams
       extend self
 
-      INT_REGEX   = /\A[+-]?\d+\z/
+      # :nodoc:
+      INT_REGEX = /\A[+-]?\d+\z/
+      # :nodoc:
       FLOAT_REGEX = /\A[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?\z|\A[+-]?\d+[eE][+-]?\d+\z/
 
+      # Splits a semicolon-separated SQL string into individual non-empty statements,
+      # ignoring semicolons inside quotes and SQL comments.
       def split_statements(sql : String) : Array(String)
         ::PgWire::SqlUtils.split_statements(sql)
       end
 
+      # Returns the highest `$N` parameter placeholder index referenced in `sql`
+      # (or `0` if none appear outside literals and comments).
       def max_param_index(sql : String) : Int32
         ::PgWire::SqlUtils.max_param_index(sql)
       end
@@ -823,6 +905,8 @@ module Querious
         out.to_s
       end
 
+      # Formats a bound parameter `value` into a safely escaped SQL literal
+      # guided by PostgreSQL type `oid` (or inferred when `OID_UNKNOWN`).
       def format_literal(
         value : String?,
         oid : Int32 = OID_UNKNOWN,
@@ -876,6 +960,8 @@ module Querious
         end
       end
 
+      # Wraps `value` in single-quoted SQL string literal syntax, escaping
+      # embedded single quotes and stripping NUL bytes.
       def quote_string(value : String) : String
         String.build(value.bytesize + 2) do |io|
           io << '\''
@@ -939,10 +1025,14 @@ module Querious
 
     # Result of a `psql` / driver meta-command (such as `SET`, `SHOW`, `SELECT version()`).
     struct MetaResult
+      # Output column descriptions (`empty` for commands that do not return rows).
       getter fields : Array(FieldDescription)
+      # Text-encoded result rows matching `#fields`.
       getter rows : Array(Array(String?))
+      # PostgreSQL `CommandComplete` tag (e.g. `"SET"`, `"SHOW"`, `"SELECT 1"`).
       getter command_tag : String
 
+      # Creates a `MetaResult` with `fields`, `rows`, and `command_tag`.
       def initialize(
         @fields : Array(FieldDescription),
         @rows : Array(Array(String?)),
@@ -950,6 +1040,7 @@ module Querious
       )
       end
 
+      # Returns `true` when this meta-command produces a result set (`!fields.empty?`).
       def returns_rows? : Bool
         !@fields.empty?
       end
@@ -972,23 +1063,39 @@ module Querious
     # server.stop
     # ```
     class Server
+      # Callback resolving a per-tenant `Querious::Session` for each client connection.
       alias SessionProvider = Proc(Querious::Security::TenantContext?, Querious::Session)
+      # Callback executing a SQL query string with tenant context and cancellation token,
+      # returning a streaming `Querious::RecordBatchStream`.
       alias QueryExecutor = Proc(String, Querious::Security::TenantContext?, Querious::CancellationToken, Querious::RecordBatchStream)
 
+      # Default `Querious::Session` backing connections when `#session_provider` is not set.
       getter session : Session
+      # Server version string advertised to PostgreSQL clients in startup parameters and `version()`.
       getter server_version : String
+      # Returns `true` if cleartext TCP connections are rejected unless upgraded via SSL.
       getter? require_ssl : Bool
+      # Optional `Querious::Security::AuthProvider` used to authenticate client credentials.
       getter auth_provider : Security::AuthProvider?
+      # Optional `Querious::Security::QuotaEnforcer` enforcing concurrency, scan, and memory budgets.
       getter quota_enforcer : Security::QuotaEnforcer?
+      # Optional `Querious::Security::UsageMeter` recording per-tenant query bytes.
       getter usage_meter : Security::UsageMeter?
+      # Optional server-enforced maximum statement timeout.
       getter query_timeout : Time::Span?
+      # Optional multi-tenant session resolver invoked on connection startup.
       getter session_provider : SessionProvider?
+      # Optional custom SQL query executor bypassing direct local session execution.
       getter query_executor : QueryExecutor?
+      # Underlying `::PgWire::Server` instance managing sockets, TLS, and wire framing.
       getter pgwire_server : ::PgWire::Server
 
       @tenant_mutex = Sync::Mutex.new
       @pending_tenants = {} of Fiber => Security::TenantContext
 
+      # Creates a new PostgreSQL wire server backed by `session` on `host:port`,
+      # registering `PgCatalog` and configuring authentication, TLS, timeouts,
+      # and optional multi-tenant/security hooks.
       def initialize(
         @session : Session,
         host : String = "127.0.0.1",
@@ -1044,14 +1151,17 @@ module Querious
         )
       end
 
+      # Returns the bound listen address (e.g. `"127.0.0.1"`).
       def host : String
         @pgwire_server.host
       end
 
+      # Returns the bound TCP port (resolving the ephemeral port when initialized with `port: 0`).
       def port : Int32
         @pgwire_server.port
       end
 
+      # Returns the currently configured server TLS context, if any.
       def ssl_context : OpenSSL::SSL::Context::Server?
         @pgwire_server.ssl_context
       end
@@ -2107,6 +2217,7 @@ module Querious
     # client.close
     # ```
     class WireClient
+      # Underlying `::PgWire::Client` managing the wire connection.
       getter client : ::PgWire::Client
 
       # Connects to a PostgreSQL v3 server at `host:port`, performs startup and
@@ -2140,9 +2251,12 @@ module Querious
         new(pg_client)
       end
 
+      # Wraps an already connected `::PgWire::Client`.
       def initialize(@client : ::PgWire::Client)
       end
 
+      # Performs PostgreSQL v3 startup and optional SSL/password negotiation over
+      # an existing connected `raw_socket`.
       def initialize(
         raw_socket : TCPSocket,
         user : String = "querious",
@@ -2169,53 +2283,77 @@ module Querious
         end
       end
 
+      # Returns the runtime `ParameterStatus` key/value pairs reported by the server.
       def server_params : Hash(String, String)
         @client.server_params
       end
 
+      # Returns the backend process/connection ID from `BackendKeyData`.
       def backend_pid : Int32
         @client.backend_pid
       end
 
+      # Returns the backend cancellation secret key from `BackendKeyData`.
       def backend_secret_key : Int32
         @client.backend_secret_key
       end
 
+      # Returns `true` if the server declined SSL negotiation (`'N'`).
       def ssl_rejected? : Bool
         @client.ssl_rejected?
       end
 
+      # Returns `true` if this connection is encrypted over TLS.
       def ssl_active? : Bool
         @client.ssl_active?
       end
 
+      # Returns the `FieldDescription` array from the most recent query result.
       def last_fields : Array(FieldDescription)
         @client.last_fields
       end
 
+      # Returns the `CommandComplete` tag from the most recent query.
       def last_command_tag : String
         @client.last_command_tag
       end
 
+      # Returns the parameter OIDs returned by the most recent `ParameterDescription`.
       def last_param_oids : Array(Int32)
         @client.last_param_oids
       end
 
+      # Returns the transaction status indicator from the latest `ReadyForQuery` (`'I'`, `'T'`, or `'E'`).
       def ready_status : Char
         @client.ready_status.to_char
       end
 
+      # Sends an out-of-band PostgreSQL `CancelRequest` for the currently running query.
       def cancel : Nil
         @client.cancel
       end
 
       # Executes a Simple Query (`'Q'`) and returns `{column_names, rows}`.
+      #
+      # ```
+      # cols, rows = client.simple_query("SELECT 1 AS n, 'ok' AS status")
+      # cols # => ["n", "status"]
+      # rows # => [["1", "ok"]]
+      # ```
       def simple_query(sql : String) : {Array(String), Array(Array(String?))}
         WireClient.wrap_errors { @client.simple_query_strings(sql) }
       end
 
       # Executes a full Extended Query cycle (`Parse` -> `Bind` -> `Describe` -> `Execute`
       # -> optional `Close` -> `Sync`) and returns `{column_names, rows}`.
+      #
+      # ```
+      # cols, rows = client.extended_query(
+      #   "SELECT $1::int + $2::int AS sum",
+      #   params: ["10", "32"],
+      #   param_oids: [Querious::PG::OID_INT4, Querious::PG::OID_INT4],
+      # )
+      # ```
       def extended_query(
         sql : String,
         params : Array(String?) = [] of String?,
@@ -2241,6 +2379,7 @@ module Querious
         {res.column_names, res.string_rows}
       end
 
+      # Queues an Extended Query `Parse` (`'P'`) message for `statement_name`.
       def send_parse(
         statement_name : String,
         sql : String,
@@ -2249,6 +2388,7 @@ module Querious
         @client.send_parse(statement_name, sql, param_oids)
       end
 
+      # Queues an Extended Query `Bind` (`'B'`) message binding `params` to `portal_name`.
       def send_bind(
         portal_name : String,
         statement_name : String,
@@ -2262,42 +2402,54 @@ module Querious
         @client.send_bind(portal_name, statement_name, raw, pf, rf)
       end
 
+      # Queues an Extended Query `Describe` (`'D'`) message (`target_type` `'S'` or `'P'`).
       def send_describe(target_type : Char, name : String) : Nil
         @client.send_describe(target_type, name)
       end
 
+      # Queues an Extended Query `Execute` (`'E'`) message for `portal_name` with optional `max_rows`.
       def send_execute(portal_name : String, max_rows : Int32 = 0) : Nil
         @client.send_execute(portal_name, max_rows)
       end
 
+      # Queues an Extended Query `Close` (`'C'`) message (`target_type` `'S'` or `'P'`).
       def send_close(target_type : Char, name : String) : Nil
         @client.send_close(target_type, name)
       end
 
+      # Queues a PostgreSQL `Flush` (`'H'`) message requesting the server to flush buffered replies.
       def send_flush : Nil
         @client.send_flush
       end
 
+      # Queues a PostgreSQL `Sync` (`'S'`) message closing the current extended-query pipeline.
       def send_sync : Nil
         @client.send_sync
       end
 
+      # Flushes the underlying client output buffer to the network socket.
       def flush : Nil
         @client.flush
       end
 
+      # Reads the next raw typed backend wire message `{tag, payload}`, or `nil` on EOF.
       def read_message : {Char, Bytes}?
         @client.read_message
       end
 
+      # Executes a `COPY ... FROM STDIN` statement, yielding a `::PgWire::CopyOutWriter`
+      # and returning the final `CommandComplete` tag.
       def copy_in(sql : String, &block : ::PgWire::CopyOutWriter ->) : String
         WireClient.wrap_errors { @client.copy_in(sql, &block) }
       end
 
+      # Executes a `COPY ... TO STDOUT` statement, yielding each raw `CopyData` chunk
+      # and returning the final `CommandComplete` tag.
       def copy_out(sql : String, &block : Bytes ->) : String
         WireClient.wrap_errors { @client.copy_out(sql, &block) }
       end
 
+      # Sends a PostgreSQL `Terminate` (`'X'`) message and closes the client socket.
       def close : Nil
         @client.close
       end
