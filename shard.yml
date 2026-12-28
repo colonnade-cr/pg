@@ -1,11 +1,11 @@
-name: querious-pg
+name: colonnade-pg
 version: 0.1.0
 
 authors:
   - Stephen Belanger
 
 description: |
-  Pure-Crystal PostgreSQL Wire Protocol v3 server and wire client for Querious.
+  Pure-Crystal PostgreSQL Wire Protocol v3 server and wire client for Colonnade.
 
 crystal: '>= 1.22.0'
 license: MIT
@@ -14,9 +14,9 @@ dependencies:
   pgwire:
     github: Qard/pgwire.cr
     branch: main
-  querious-engine:
-    github: querious-cr/engine
+  colonnade-engine:
+    github: colonnade-cr/engine
     branch: main
-  querious-metrics:
-    github: querious-cr/metrics
+  colonnade-metrics:
+    github: colonnade-cr/metrics
     branch: main

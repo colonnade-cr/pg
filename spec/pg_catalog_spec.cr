@@ -1,37 +1,37 @@
 require "./spec_helper"
 
 private def register_empty_table(
-  session : Querious::Session,
+  session : Colonnade::Session,
   name : String,
   schema : Arrow::Schema,
-) : Querious::MemoryTable
+) : Colonnade::MemoryTable
   session.register_batches(name, schema, [] of Arrow::RecordBatch)
 end
 
 describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)" do
   it "dynamically exposes tables in information_schema.tables including tables registered after PgServer starts" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       spans_schema = Arrow::Schema.new([
         Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
         Arrow::Field.new("duration_ns", Arrow::DataType.int64, nullable: false),
       ])
       spans_tbl = register_empty_table(session, "spans", spans_schema)
 
-      server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0)
       server.start
 
-      logs_tbl : Querious::MemoryTable? = nil
-      rollup_tbl : Querious::MemoryTable? = nil
+      logs_tbl : Colonnade::MemoryTable? = nil
+      rollup_tbl : Colonnade::MemoryTable? = nil
       begin
-        client = Querious::PG::WireClient.connect("127.0.0.1", server.port)
+        client = Colonnade::PG::WireClient.connect("127.0.0.1", server.port)
         begin
           # Initial query sees `spans` in public
           cols, rows = client.simple_query(
             "SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name"
           )
           cols.should eq(["table_catalog", "table_schema", "table_name", "table_type"])
-          rows.should eq([["querious", "public", "spans", "BASE TABLE"]])
+          rows.should eq([["colonnade", "public", "spans", "BASE TABLE"]])
 
           # Unfiltered query includes user BASE TABLEs and system VIEWs
           _, all_rows = client.simple_query(
@@ -84,7 +84,7 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
 
   it "exposes accurate column metadata and PostgreSQL data types in information_schema.columns and schemata" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       rich_schema = Arrow::Schema.new([
         Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
         Arrow::Field.new("span_id", Arrow::DataType.int64, nullable: false),
@@ -102,11 +102,11 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
       spans_tbl = register_empty_table(session, "spans", rich_schema)
       session.register_schema("custom_ns")
 
-      server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0)
       server.start
 
       begin
-        client = Querious::PG::WireClient.connect("127.0.0.1", server.port)
+        client = Colonnade::PG::WireClient.connect("127.0.0.1", server.port)
         begin
           cols, rows = client.simple_query(
             "SELECT table_catalog, table_schema, table_name, column_name, ordinal_position, is_nullable, data_type, udt_name " \
@@ -117,18 +117,18 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
             "ordinal_position", "is_nullable", "data_type", "udt_name",
           ])
           rows.should eq([
-            ["querious", "public", "spans", "trace_id", "1", "NO", "text", "text"],
-            ["querious", "public", "spans", "span_id", "2", "NO", "bigint", "int8"],
-            ["querious", "public", "spans", "status_code", "3", "YES", "integer", "int4"],
-            ["querious", "public", "spans", "shard_id", "4", "NO", "smallint", "int2"],
-            ["querious", "public", "spans", "duration_ms", "5", "YES", "double precision", "float8"],
-            ["querious", "public", "spans", "sample_rate", "6", "YES", "real", "float4"],
-            ["querious", "public", "spans", "is_error", "7", "NO", "boolean", "bool"],
-            ["querious", "public", "spans", "payload", "8", "YES", "bytea", "bytea"],
-            ["querious", "public", "spans", "event_date", "9", "NO", "date", "date"],
-            ["querious", "public", "spans", "start_time", "10", "NO", "timestamp with time zone", "timestamptz"],
-            ["querious", "public", "spans", "local_time", "11", "YES", "timestamp without time zone", "timestamp"],
-            ["querious", "public", "spans", "cost", "12", "YES", "numeric", "numeric"],
+            ["colonnade", "public", "spans", "trace_id", "1", "NO", "text", "text"],
+            ["colonnade", "public", "spans", "span_id", "2", "NO", "bigint", "int8"],
+            ["colonnade", "public", "spans", "status_code", "3", "YES", "integer", "int4"],
+            ["colonnade", "public", "spans", "shard_id", "4", "NO", "smallint", "int2"],
+            ["colonnade", "public", "spans", "duration_ms", "5", "YES", "double precision", "float8"],
+            ["colonnade", "public", "spans", "sample_rate", "6", "YES", "real", "float4"],
+            ["colonnade", "public", "spans", "is_error", "7", "NO", "boolean", "bool"],
+            ["colonnade", "public", "spans", "payload", "8", "YES", "bytea", "bytea"],
+            ["colonnade", "public", "spans", "event_date", "9", "NO", "date", "date"],
+            ["colonnade", "public", "spans", "start_time", "10", "NO", "timestamp with time zone", "timestamptz"],
+            ["colonnade", "public", "spans", "local_time", "11", "YES", "timestamp without time zone", "timestamp"],
+            ["colonnade", "public", "spans", "cost", "12", "YES", "numeric", "numeric"],
           ])
 
           # Extended Query filtering on information_schema.columns
@@ -144,10 +144,10 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
           )
           s_cols.should eq(["catalog_name", "schema_name", "schema_owner"])
           s_rows.should eq([
-            ["querious", "custom_ns", "querious"],
-            ["querious", "information_schema", "querious"],
-            ["querious", "pg_catalog", "querious"],
-            ["querious", "public", "querious"],
+            ["colonnade", "custom_ns", "colonnade"],
+            ["colonnade", "information_schema", "colonnade"],
+            ["colonnade", "pg_catalog", "colonnade"],
+            ["colonnade", "public", "colonnade"],
           ])
         ensure
           client.close
@@ -161,17 +161,17 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
 
   it "serves pg_catalog tables (pg_tables, pg_namespace, pg_class, pg_attribute, pg_type, pg_database) with joinable OIDs and helper UDFs" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      # Register with custom database name via Querious::Pg::PgCatalog alias; verify idempotency
-      Querious::Pg::PgCatalog.register(session, database_name: "sequins")
-      Querious::Pg::PgCatalog.register(session, database_name: "ignored_second_call")
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      # Register with custom database name via Colonnade::Pg::PgCatalog alias; verify idempotency
+      Colonnade::Pg::PgCatalog.register(session, database_name: "sequins")
+      Colonnade::Pg::PgCatalog.register(session, database_name: "ignored_second_call")
 
-      server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0)
       server.start
 
-      spans_tbl : Querious::MemoryTable? = nil
+      spans_tbl : Colonnade::MemoryTable? = nil
       begin
-        client = Querious::PG::WireClient.connect("127.0.0.1", server.port, database: "sequins")
+        client = Colonnade::PG::WireClient.connect("127.0.0.1", server.port, database: "sequins")
         begin
           # 1. Empty session returns 0 rows cleanly for pg_tables
           pt_cols, pt_empty = client.simple_query("SELECT * FROM pg_catalog.pg_tables")
@@ -193,7 +193,7 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
           # 2. pg_catalog.pg_tables now shows `spans`
           _, pt_rows = client.simple_query("SELECT * FROM pg_catalog.pg_tables")
           pt_rows.should eq([
-            ["public", "spans", "querious", nil, "f", "f", "f", "f"],
+            ["public", "spans", "colonnade", nil, "f", "f", "f", "f"],
           ])
 
           # 3. pg_catalog.pg_namespace returns standard PostgreSQL OIDs
@@ -270,7 +270,7 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
 
   it "automatically registers PgCatalog on fresh per-tenant sessions from session_provider and routes catalog queries locally even with query_executor" do
     with_checked_pool do |pool|
-      default_session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      default_session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
 
       span_schema = Arrow::Schema.new([
         Arrow::Field.new("note", Arrow::DataType.utf8_view, nullable: false),
@@ -282,13 +282,13 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
         Arrow::Utf8ViewArray.from_values(["beta-row"], pool: pool),
       ] of Arrow::ColumnArray)
 
-      auth = Querious::Security::AuthProvider.new
-      auth.add_api_key("acme-key", "acme", [Querious::Security::Role::Query])
-      auth.add_api_key("beta-key", "beta", [Querious::Security::Role::Query])
+      auth = Colonnade::Security::AuthProvider.new
+      auth.add_api_key("acme-key", "acme", [Colonnade::Security::Role::Query])
+      auth.add_api_key("beta-key", "beta", [Colonnade::Security::Role::Query])
 
       # Fresh per-connection session factory (matching sequins-pro's `@database.session(...)`)
-      provider = Querious::PG::Server::SessionProvider.new do |tctx|
-        fresh = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      provider = Colonnade::PG::Server::SessionProvider.new do |tctx|
+        fresh = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         case tctx.try(&.tenant_id)
         when "acme"
           fresh.register_batches("acme_spans", span_schema, [acme_batch])
@@ -301,9 +301,9 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
       # Simulated distributed query_executor that builds its own session WITHOUT PgCatalog
       exec_queries = [] of String
       exec_mutex = Mutex.new
-      executor = Querious::PG::Server::QueryExecutor.new do |sql, tctx, cancel|
+      executor = Colonnade::PG::Server::QueryExecutor.new do |sql, tctx, cancel|
         exec_mutex.synchronize { exec_queries << sql }
-        remote = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        remote = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         case tctx.try(&.tenant_id)
         when "acme"
           remote.register_batches("acme_spans", span_schema, [acme_batch])
@@ -313,7 +313,7 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
         remote.execute_stream(remote.sql(sql), cancel)
       end
 
-      server = Querious::PG::Server.new(
+      server = Colonnade::PG::Server.new(
         session: default_session,
         host: "127.0.0.1",
         port: 0,
@@ -324,8 +324,8 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
       server.start
 
       begin
-        acme = Querious::PG::WireClient.connect("127.0.0.1", server.port, user: "a", password: "acme-key", ssl_negotiate: false)
-        beta = Querious::PG::WireClient.connect("127.0.0.1", server.port, user: "b", password: "beta-key", ssl_negotiate: false)
+        acme = Colonnade::PG::WireClient.connect("127.0.0.1", server.port, user: "a", password: "acme-key", ssl_negotiate: false)
+        beta = Colonnade::PG::WireClient.connect("127.0.0.1", server.port, user: "b", password: "beta-key", ssl_negotiate: false)
         begin
           # Tenant A sees only `acme_spans` in information_schema & pg_catalog (Simple & Extended)
           _, acme_tables = acme.simple_query("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'")
@@ -362,18 +362,18 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
 
   it "handles Grafana, psql, and pgx/v5 meta-queries cleanly (current_setting, SHOW, SET, pg_encoding_to_char, DEALLOCATE, DISCARD)" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0)
       server.start
 
       begin
-        client = Querious::PG::WireClient.connect("127.0.0.1", server.port)
+        client = Colonnade::PG::WireClient.connect("127.0.0.1", server.port)
         begin
           # Grafana PostgreSQL datasource version check
           cols, rows = client.simple_query("SELECT current_setting('server_version_num')::int")
           cols.should eq(["current_setting"])
           rows.should eq([["160000"]])
-          client.last_fields[0].type_oid.should eq(Querious::PG::OID_INT4)
+          client.last_fields[0].type_oid.should eq(Colonnade::PG::OID_INT4)
 
           # current_setting with 2nd missing_ok argument and alias
           cols, rows = client.simple_query("SELECT current_setting('TimeZone', true) AS tz")
@@ -406,8 +406,8 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
           _, efd = client.simple_query("SHOW extra_float_digits")
           efd.should eq([["3"]])
 
-          client.simple_query("SET querious.custom_opt = 'enabled'")
-          _, custom_opt = client.simple_query("SHOW querious.custom_opt")
+          client.simple_query("SET colonnade.custom_opt = 'enabled'")
+          _, custom_opt = client.simple_query("SHOW colonnade.custom_opt")
           custom_opt.should eq([["enabled"]])
 
           client.simple_query("SET NAMES 'UTF8'")
@@ -430,7 +430,7 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
 
           _, rec_rows = client.simple_query("SELECT pg_is_in_recovery()")
           rec_rows.should eq([["f"]])
-          client.last_fields[0].type_oid.should eq(Querious::PG::OID_BOOL)
+          client.last_fields[0].type_oid.should eq(Colonnade::PG::OID_BOOL)
 
           # DEALLOCATE, DISCARD, RESET, SAVEPOINT/RELEASE
           client.simple_query("DEALLOCATE ALL")
@@ -463,21 +463,21 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
   it "serves concurrent catalog queries across parallel fibers without leaking memory" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("pg-catalog-spec", maximum: 2)
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
       schema = Arrow::Schema.new([
         Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
         Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: true),
       ])
       tbl = register_empty_table(session, "metrics", schema)
 
-      server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0, exec_ctx: ctx)
+      server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0, exec_ctx: ctx)
       server.start
 
       begin
         done = Channel(Tuple(Int32, Array(Array(String?)))).new(4)
         4.times do |i|
           ctx.spawn do
-            c = Querious::PG::WireClient.connect("127.0.0.1", server.port)
+            c = Colonnade::PG::WireClient.connect("127.0.0.1", server.port)
             begin
               _, r = case i % 4
                      when 0
@@ -515,17 +515,17 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
 
   it "executes verbatim PostgreSQL 16 psql \\dn, \\dt, and \\d <table> catalog queries" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       tbl_schema = Arrow::Schema.new([
         Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
         Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
       ])
       tbl = register_empty_table(session, "spans", tbl_schema)
-      server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0)
       server.start
 
       begin
-        client = Querious::PG::WireClient.connect("127.0.0.1", server.port)
+        client = Colonnade::PG::WireClient.connect("127.0.0.1", server.port)
         begin
           # 1. psql \dn
           _, dn_rows = client.simple_query(<<-SQL)
@@ -535,7 +535,7 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
               WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
               ORDER BY 1
             SQL
-          dn_rows.should eq([["public", "querious"]])
+          dn_rows.should eq([["public", "colonnade"]])
 
           # 2. psql \dt
           _, dt_rows = client.simple_query(<<-SQL)
@@ -553,7 +553,7 @@ describe "PostgreSQL Catalog Interoperability (information_schema & pg_catalog)"
                 AND pg_catalog.pg_table_is_visible(c.oid)
               ORDER BY 1,2
             SQL
-          dt_rows.should eq([["public", "spans", "table", "querious"]])
+          dt_rows.should eq([["public", "spans", "table", "colonnade"]])
 
           # 3. psql \d spans (OID lookup + table metadata + attributes + policy + statistic_ext + publication + inherits)
           _, oid_rows = client.simple_query(<<-SQL)

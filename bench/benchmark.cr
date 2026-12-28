@@ -1,5 +1,5 @@
 require "json"
-require "../src/querious-pg"
+require "../src/colonnade-pg"
 
 module PgBench
   struct BenchResult
@@ -95,7 +95,7 @@ module PgBench
     results = [] of BenchResult
 
     pool = Arrow::MemoryPool.new
-    session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+    session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
 
     schema = Arrow::Schema.new([
       Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
@@ -113,15 +113,15 @@ module PgBench
       Arrow::BooleanArray.from_values(Array(Bool).new(row_count) { |i| (i & 1) == 0 }, pool: pool),
     ] of Arrow::ColumnArray)
 
-    tables = [] of Querious::MemoryTable
+    tables = [] of Colonnade::MemoryTable
     tables << session.register_batches("items", schema, [batch])
     5.times do |idx|
       tables << session.register_batches("metrics_#{idx}", schema, [] of Arrow::RecordBatch)
     end
 
-    server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
+    server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0)
     server.start
-    client = Querious::PG::WireClient.connect("127.0.0.1", server.port)
+    client = Colonnade::PG::WireClient.connect("127.0.0.1", server.port)
 
     begin
       # 1. Loopback PG Wire v3 query returning 10k rows
@@ -147,7 +147,7 @@ module PgBench
       tables.each(&.release)
     end
 
-    report = BenchReport.new("querious-pg", results)
+    report = BenchReport.new("colonnade-pg", results)
     if json_mode
       puts report.to_json
     else
