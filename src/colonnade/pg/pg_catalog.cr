@@ -1,21 +1,21 @@
 require "sync"
-require "querious-engine"
-require "querious-metrics"
+require "colonnade-engine"
+require "colonnade-metrics"
 require "./pgwire"
 
-module Querious
+module Colonnade
   module PG
     # Dynamic PostgreSQL catalog compatibility layer providing virtual
-    # `information_schema` and `pg_catalog` schemas on any `Querious::Session`.
+    # `information_schema` and `pg_catalog` schemas on any `Colonnade::Session`.
     #
     # All tables are computed dynamically from `session.default_catalog` on each
-    # scan using `Querious::Metrics::VirtualTableExec` (allocating directly from
+    # scan using `Colonnade::Metrics::VirtualTableExec` (allocating directly from
     # the query's `TaskContext#memory_pool` with zero static off-GC buffers),
     # so tables registered after startup or per-tenant sessions appear immediately.
     #
     # ```
-    # session = Querious::Session.new
-    # Querious::PG::PgCatalog.register(session)
+    # session = Colonnade::Session.new
+    # Colonnade::PG::PgCatalog.register(session)
     # batches = session.collect(session.sql("SELECT schemaname, tablename FROM pg_catalog.pg_tables"))
     # batches.each(&.release)
     # ```
@@ -59,9 +59,9 @@ module Querious
       # Registers virtual `information_schema` and `pg_catalog` schemas (plus
       # common PG catalog helper UDFs) on `session` idempotently.
       def self.register(
-        session : Querious::Session,
+        session : Colonnade::Session,
         database_name : String = session.default_catalog_name,
-        owner : String = "querious",
+        owner : String = "colonnade",
       ) : Nil
         cat = session.default_catalog
         if cat.schema?("information_schema") && cat.schema?("pg_catalog")
@@ -108,13 +108,13 @@ module Querious
       # `pg_class.oid` and `pg_attribute.attrelid` join consistently across scans.
       #
       # ```
-      # oid = Querious::PG::PgCatalog.table_oid("public", "events")
+      # oid = Colonnade::PG::PgCatalog.table_oid("public", "events")
       # ```
       def self.table_oid(schema_name : String, table_name : String) : Int32
         100_000_i32 + (fnv1a_32("#{schema_name}.#{table_name}") % 1_000_000_000_u32).to_i32
       end
 
-      # Maps a Querious `Arrow::DataType` to its PostgreSQL
+      # Maps a Colonnade `Arrow::DataType` to its PostgreSQL
       # `information_schema.columns.data_type` SQL type name.
       def self.pg_data_type(data_type : Arrow::DataType) : String
         case data_type.kind
@@ -145,7 +145,7 @@ module Querious
         end
       end
 
-      # Maps a Querious `Arrow::DataType` to its PostgreSQL
+      # Maps a Colonnade `Arrow::DataType` to its PostgreSQL
       # `information_schema.columns.udt_name` internal type name.
       def self.pg_udt_name(data_type : Arrow::DataType) : String
         case data_type.kind
@@ -253,14 +253,14 @@ module Querious
       end
 
       # Normalizes PostgreSQL catalog SQL syntax (used by `psql \dt`, `\dn`, `\d`,
-      # pgAdmin, DBeaver, etc.) into standard SQL understood by Querious's parser:
+      # pgAdmin, DBeaver, etc.) into standard SQL understood by Colonnade's parser:
       # - `OPERATOR(pg_catalog.~)` / `!~` / `~` / `~*` / `!~*` -> `pg_regex_[i]match(...)`
       # - `COLLATE pg_catalog.default` / `COLLATE "default"` -> stripped
       # - `pg_catalog.<udf>(` -> `<udf>(` for registered catalog helper UDFs
       # - `::pg_catalog.regtype` / `::regclass` -> `::text`
       #
       # ```
-      # sql = Querious::PG::PgCatalog.normalize_pg_sql(
+      # sql = Colonnade::PG::PgCatalog.normalize_pg_sql(
       #   "SELECT n.nspname FROM pg_catalog.pg_namespace n WHERE n.nspname !~ '^pg_'"
       # )
       # ```
@@ -455,7 +455,7 @@ module Querious
                 elsif pg_sch = cat.schema?("pg_catalog").as?(PgCatalogSchemaProvider)
                   pg_sch.owner
                 else
-                  "querious"
+                  "colonnade"
                 end
 
         # Build live matching rows directly from `session.default_catalog`
@@ -612,7 +612,7 @@ module Querious
         hash
       end
 
-      private def self.register_helper_udfs(session : Querious::Session, owner : String = "querious") : Nil
+      private def self.register_helper_udfs(session : Colonnade::Session, owner : String = "colonnade") : Nil
         unless session.udf?("pg_encoding_to_char")
           session.register_udf("pg_encoding_to_char", Arrow::DataType.utf8_view, nullable: false) do |args, pool|
             len = args.empty? ? 1 : args[0].length
@@ -1592,7 +1592,7 @@ module Querious
       # ------------------------------------------------------------------
 
       # Virtual `SchemaProvider` exposing PostgreSQL `information_schema` tables
-      # (`tables`, `columns`, `schemata`) dynamically from a `Querious::Session`.
+      # (`tables`, `columns`, `schemata`) dynamically from a `Colonnade::Session`.
       class InformationSchemaProvider
         include SchemaProvider
 
@@ -1624,7 +1624,7 @@ module Querious
 
       # Virtual `SchemaProvider` exposing PostgreSQL `pg_catalog` tables
       # (`pg_tables`, `pg_namespace`, `pg_class`, `pg_attribute`, `pg_type`, etc.)
-      # dynamically from a `Querious::Session`.
+      # dynamically from a `Colonnade::Session`.
       class PgCatalogSchemaProvider
         include SchemaProvider
 
@@ -1747,6 +1747,6 @@ module Querious
     end
   end
 
-  # Convenience CamelCase alias so both `Querious::PG::*` and `Querious::Pg::*` work.
+  # Convenience CamelCase alias so both `Colonnade::PG::*` and `Colonnade::Pg::*` work.
   alias Pg = PG
 end

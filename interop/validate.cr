@@ -1,7 +1,7 @@
-require "../src/querious-pg"
+require "../src/colonnade-pg"
 
-# Self-contained external validation suite for querious-pg:
-# Spawns a live Querious::PG::Server on an ephemeral localhost port with test
+# Self-contained external validation suite for colonnade-pg:
+# Spawns a live Colonnade::PG::Server on an ephemeral localhost port with test
 # tables registered and runs real `psql` CLI commands against it:
 #   1. Simple query protocol (SELECT, WHERE, GROUP BY, ORDER BY, LIMIT, JOIN,
 #      NULLs, booleans, floats, strings, integers)
@@ -9,7 +9,7 @@ require "../src/querious-pg"
 #   3. `pg_catalog` & `information_schema` introspection (`\dt`, tables, version)
 #   4. Multi-statement queries & error recovery on the same `psql` connection
 #
-# Run from shards/querious-pg:
+# Run from shards/colonnade-pg:
 #   crystal run -Dexecution_context interop/validate.cr
 
 def find_psql_bin : String
@@ -52,8 +52,8 @@ def run_psql(
   args = [
     "-h", "127.0.0.1",
     "-p", port.to_s,
-    "-U", "querious",
-    "-d", "querious",
+    "-U", "colonnade",
+    "-d", "colonnade",
     "-X",
   ] + extra_args
 
@@ -79,7 +79,7 @@ def assert_true(cond : Bool, label : String) : Nil
 end
 
 puts "========================================================================"
-puts "querious-pg External Interop Validation vs. live psql CLI"
+puts "colonnade-pg External Interop Validation vs. live psql CLI"
 puts "========================================================================"
 
 t0 = Time.instant
@@ -88,7 +88,7 @@ psql_major = psql_major_version(psql)
 puts "  · Using psql: #{psql} (major version #{psql_major})"
 
 pool = Arrow::MemoryPool.new
-session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
 
 items_schema = Arrow::Schema.new([
   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
@@ -119,12 +119,12 @@ depts_batch = Arrow::RecordBatch.new(depts_schema, [
 items_table = session.register_batches("items", items_schema, [items_batch])
 depts_table = session.register_batches("departments", depts_schema, [depts_batch])
 
-server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
+server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0)
 server.start
 
 begin
   port = server.port
-  puts "  · Live Querious::PG::Server listening on 127.0.0.1:#{port}"
+  puts "  · Live Colonnade::PG::Server listening on 127.0.0.1:#{port}"
 
   # 1. Simple query protocol: SELECT, NULLs, booleans, floats, strings, ORDER BY, LIMIT
   puts "  [1/4] Simple query protocol (types, NULLs, WHERE, GROUP BY, ORDER BY, LIMIT, JOIN)..."
@@ -214,7 +214,7 @@ begin
     assert_eq(code, 0, "psql -v variable query exit (stderr=#{err_s})")
     assert_eq(out_s.lines.map(&.strip).reject(&.empty?), ["1|widget", "3|bolt"], "psql -v rows")
 
-    wc = Querious::PG::WireClient.connect("127.0.0.1", port)
+    wc = Colonnade::PG::WireClient.connect("127.0.0.1", port)
     begin
       _, ext_rows = wc.extended_query(
         "SELECT id, name FROM items WHERE dept_id = $1 AND active = $2 ORDER BY id ASC",
@@ -251,7 +251,7 @@ begin
     ["-v", "ON_ERROR_STOP=1", "-A", "-t", "-c", "SELECT version()"],
   )
   assert_eq(code, 0, "SELECT version() exit (stderr=#{err_s})")
-  assert_true(out_s.includes?("Querious"), "SELECT version() includes Querious: #{out_s}")
+  assert_true(out_s.includes?("Colonnade"), "SELECT version() includes Colonnade: #{out_s}")
   puts "    · Verified \\dt, information_schema.tables, and SELECT version()"
 
   # 4. Multi-statement execution & error recovery on the same psql connection
@@ -284,9 +284,9 @@ begin
   puts "    · Verified multi-statement simple query and clean error recovery on same connection"
 
   elapsed_ms = (Time.instant - t0).total_milliseconds.round(1)
-  puts "=> PASS querious-pg (all 4 psql protocol suites passed, #{elapsed_ms}ms)"
+  puts "=> PASS colonnade-pg (all 4 psql protocol suites passed, #{elapsed_ms}ms)"
 rescue ex
-  puts "=> FAIL querious-pg: #{ex.class}: #{ex.message}"
+  puts "=> FAIL colonnade-pg: #{ex.class}: #{ex.message}"
   exit 1
 ensure
   server.stop

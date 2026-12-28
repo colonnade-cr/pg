@@ -1,7 +1,7 @@
 require "pgwire"
 require "sync"
-require "querious-engine"
-require "querious-metrics"
+require "colonnade-engine"
+require "colonnade-metrics"
 
 struct ::PgWire::FieldDescription
   # Builds PostgreSQL `FieldDescription` entries for every field in `schema`,
@@ -12,8 +12,8 @@ struct ::PgWire::FieldDescription
   ) : Array(::PgWire::FieldDescription)
     Array(::PgWire::FieldDescription).new(schema.size) do |idx|
       field = schema[idx]
-      oid = Querious::PG.type_oid(field.data_type)
-      fmt = Querious::PG::Wire.resolve_format_code(result_formats, idx)
+      oid = Colonnade::PG.type_oid(field.data_type)
+      fmt = Colonnade::PG::Wire.resolve_format_code(result_formats, idx)
       new(
         name: field.name,
         type_oid: oid,
@@ -27,19 +27,19 @@ struct ::PgWire::FieldDescription
   end
 end
 
-module Querious
+module Colonnade
   # Pure-Crystal PostgreSQL Wire Protocol v3.0 server (`Server`), wire client
   # (`WireClient`), Arrow-to-DataRow codec helpers (`Wire`), and dynamic
   # `pg_catalog` / `information_schema` layer (`PgCatalog`), built on `Qard/pgwire.cr`.
   #
   # ```
-  # require "querious-pg"
+  # require "colonnade-pg"
   #
-  # session = Querious::Session.new
-  # server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 5433)
+  # session = Colonnade::Session.new
+  # server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 5433)
   # server.start
   #
-  # client = Querious::PG::WireClient.connect("127.0.0.1", server.port, ssl_negotiate: false)
+  # client = Colonnade::PG::WireClient.connect("127.0.0.1", server.port, ssl_negotiate: false)
   # cols, rows = client.simple_query("SELECT 1 + 1 AS two")
   # client.close
   # server.stop
@@ -87,11 +87,11 @@ module Querious
     # Column description alias backed directly by `::PgWire::FieldDescription`.
     alias FieldDescription = ::PgWire::FieldDescription
 
-    # Maps a Querious `Arrow::DataType` to its PostgreSQL wire type OID.
+    # Maps a Colonnade `Arrow::DataType` to its PostgreSQL wire type OID.
     #
     # ```
-    # Querious::PG.type_oid(Arrow::DataType.int64)     # => 20
-    # Querious::PG.type_oid(Arrow::DataType.utf8_view) # => 25
+    # Colonnade::PG.type_oid(Arrow::DataType.int64)     # => 20
+    # Colonnade::PG.type_oid(Arrow::DataType.utf8_view) # => 25
     # ```
     def self.type_oid(data_type : Arrow::DataType) : Int32
       case data_type.kind
@@ -127,13 +127,13 @@ module Querious
       ::PgWire.oid_size(oid)
     end
 
-    # Maps a Querious `Arrow::DataType` to its PostgreSQL `typlen`.
+    # Maps a Colonnade `Arrow::DataType` to its PostgreSQL `typlen`.
     def self.type_size(data_type : Arrow::DataType) : Int16
       oid_size(type_oid(data_type))
     end
 
     # Structured PostgreSQL `ErrorResponse` exception raised by `WireClient`.
-    class QueryError < Querious::Error
+    class QueryError < Colonnade::Error
       # PostgreSQL error severity (e.g. `"ERROR"` or `"FATAL"`).
       getter severity : String
       # Five-character SQLSTATE code (e.g. `"42601"` for syntax error).
@@ -152,9 +152,9 @@ module Querious
     #
     # ```
     # buf = IO::Memory.new
-    # Querious::PG::Wire.write_command_complete(buf, "SELECT 1")
+    # Colonnade::PG::Wire.write_command_complete(buf, "SELECT 1")
     # buf.rewind
-    # tag, payload = Querious::PG::Wire.read_typed_message(buf).not_nil!
+    # tag, payload = Colonnade::PG::Wire.read_typed_message(buf).not_nil!
     # tag # => 'C'
     # ```
     module Wire
@@ -766,10 +766,10 @@ module Querious
     # Lexical SQL helpers for `$1`, `$2`, ... parameter substitution.
     #
     # ```
-    # sql = Querious::PG::SqlParams.substitute(
+    # sql = Colonnade::PG::SqlParams.substitute(
     #   "SELECT * FROM users WHERE id = $1 AND name = $2",
     #   ["42", "Alice"],
-    #   [Querious::PG::OID_INT8, Querious::PG::OID_TEXT],
+    #   [Colonnade::PG::OID_INT8, Colonnade::PG::OID_TEXT],
     # )
     # sql # => "SELECT * FROM users WHERE id = 42 AND name = 'Alice'"
     # ```
@@ -1046,40 +1046,40 @@ module Querious
       end
     end
 
-    # Multi-fiber PostgreSQL Wire Protocol v3.0 TCP/TLS server backed by a `Querious::Session`
+    # Multi-fiber PostgreSQL Wire Protocol v3.0 TCP/TLS server backed by a `Colonnade::Session`
     # and powered by `::PgWire::Server`.
     #
     # Automatically registers `PgCatalog` (`pg_catalog` and `information_schema`) on
     # `session`, and supports Simple Query, Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`),
     # TLS negotiation (including hot-reloadable TLS via `ReloadableTlsContext`),
-    # multi-tenant `SessionProvider` / `QueryExecutor` hooks, and `querious-metrics`
+    # multi-tenant `SessionProvider` / `QueryExecutor` hooks, and `colonnade-metrics`
     # `AuthProvider`, `QuotaEnforcer`, and `UsageMeter`.
     #
     # ```
-    # session = Querious::Session.new
-    # server = Querious::PG::Server.new(session, host: "127.0.0.1", port: 0)
+    # session = Colonnade::Session.new
+    # server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0)
     # server.start
     # puts "Listening on port #{server.port}"
     # server.stop
     # ```
     class Server
-      # Callback resolving a per-tenant `Querious::Session` for each client connection.
-      alias SessionProvider = Proc(Querious::Security::TenantContext?, Querious::Session)
+      # Callback resolving a per-tenant `Colonnade::Session` for each client connection.
+      alias SessionProvider = Proc(Colonnade::Security::TenantContext?, Colonnade::Session)
       # Callback executing a SQL query string with tenant context and cancellation token,
-      # returning a streaming `Querious::RecordBatchStream`.
-      alias QueryExecutor = Proc(String, Querious::Security::TenantContext?, Querious::CancellationToken, Querious::RecordBatchStream)
+      # returning a streaming `Colonnade::RecordBatchStream`.
+      alias QueryExecutor = Proc(String, Colonnade::Security::TenantContext?, Colonnade::CancellationToken, Colonnade::RecordBatchStream)
 
-      # Default `Querious::Session` backing connections when `#session_provider` is not set.
+      # Default `Colonnade::Session` backing connections when `#session_provider` is not set.
       getter session : Session
       # Server version string advertised to PostgreSQL clients in startup parameters and `version()`.
       getter server_version : String
       # Returns `true` if cleartext TCP connections are rejected unless upgraded via SSL.
       getter? require_ssl : Bool
-      # Optional `Querious::Security::AuthProvider` used to authenticate client credentials.
+      # Optional `Colonnade::Security::AuthProvider` used to authenticate client credentials.
       getter auth_provider : Security::AuthProvider?
-      # Optional `Querious::Security::QuotaEnforcer` enforcing concurrency, scan, and memory budgets.
+      # Optional `Colonnade::Security::QuotaEnforcer` enforcing concurrency, scan, and memory budgets.
       getter quota_enforcer : Security::QuotaEnforcer?
-      # Optional `Querious::Security::UsageMeter` recording per-tenant query bytes.
+      # Optional `Colonnade::Security::UsageMeter` recording per-tenant query bytes.
       getter usage_meter : Security::UsageMeter?
       # Optional server-enforced maximum statement timeout.
       getter query_timeout : Time::Span?
@@ -1103,7 +1103,7 @@ module Querious
         password : String? = nil,
         password_validator : Proc(String, String, Bool)? = nil,
         exec_ctx : Fiber::ExecutionContext = Fiber::ExecutionContext.default,
-        @server_version : String = "16.0 (Querious #{Querious::VERSION})",
+        @server_version : String = "16.0 (Colonnade #{Colonnade::VERSION})",
         ssl_context : OpenSSL::SSL::Context::Server? = nil,
         @require_ssl : Bool = false,
         @auth_provider : Security::AuthProvider? = nil,
@@ -1126,9 +1126,9 @@ module Querious
         resolved_ssl_provider = ssl_context_provider || (reloadable_tls ? -> : OpenSSL::SSL::Context::Server? { reloadable_tls.current } : nil)
 
         extra_params = {
-          "search_path"         => "\"$user\", public",
-          "querious.tenant_id"  => "default",
-          "querious.project_id" => "default",
+          "search_path"          => "\"$user\", public",
+          "colonnade.tenant_id"  => "default",
+          "colonnade.project_id" => "default",
         }
         if to = @query_timeout
           extra_params["statement_timeout"] = to.total_milliseconds.to_i64.to_s
@@ -1233,8 +1233,8 @@ module Querious
               ::PgWire::AuthResult.ok(
                 principal: tctx.principal.presence || auth_ctx.user,
                 extra_params: {
-                  "querious.tenant_id"  => tctx.tenant_id,
-                  "querious.project_id" => tctx.project_id,
+                  "colonnade.tenant_id"  => tctx.tenant_id,
+                  "colonnade.project_id" => tctx.project_id,
                 },
               )
             rescue ex : Security::AuthenticationError
@@ -1261,7 +1261,7 @@ module Querious
       end
 
       # Prepared statement metadata stored in `::PgWire::ConnectionContext#statements`.
-      private class QueriousStatement < ::PgWire::PreparedStatement
+      private class ColonnadeStatement < ::PgWire::PreparedStatement
         getter meta_result : MetaResult?
         getter schema : Arrow::Schema?
 
@@ -1318,7 +1318,7 @@ module Querious
         end
       end
 
-      # Per-connection `::PgWire::Handler` bridging `::PgWire::Server` to `Querious::Session`.
+      # Per-connection `::PgWire::Handler` bridging `::PgWire::Server` to `Colonnade::Session`.
       private class SessionHandler < ::PgWire::Handler
         @server : Server
         @tenant_context : Security::TenantContext? = nil
@@ -1392,7 +1392,7 @@ module Querious
           with_pg_errors do
             trimmed = query.strip.rstrip(';').strip
             if trimmed.empty?
-              return QueriousStatement.new(stmt_name, "", param_oids, empty_query: true)
+              return ColonnadeStatement.new(stmt_name, "", param_oids, empty_query: true)
             end
 
             max_idx = ::PgWire::SqlUtils.max_param_index(trimmed)
@@ -1400,16 +1400,16 @@ module Querious
             raw_oids = Array(Int32).new(param_count) { |i| i < param_oids.size ? param_oids[i] : OID_UNKNOWN }
 
             if param_count == 0 && (meta = try_handle_meta_query(ctx, trimmed, mutate: false))
-              return QueriousStatement.new(stmt_name, trimmed, raw_oids, meta_result: meta)
+              return ColonnadeStatement.new(stmt_name, trimmed, raw_oids, meta_result: meta)
             end
 
             probe_sql = param_count > 0 ? SqlParams.substitute_probe(trimmed, raw_oids) : trimmed
             if meta = try_handle_meta_query(ctx, probe_sql, mutate: false)
-              QueriousStatement.new(stmt_name, trimmed, raw_oids, meta_result: meta)
+              ColonnadeStatement.new(stmt_name, trimmed, raw_oids, meta_result: meta)
             else
               eff_probe = PgCatalog.catalog_query?(probe_sql) ? PgCatalog.normalize_pg_sql(probe_sql) : probe_sql
               probe_plan = active_session.sql(eff_probe).build
-              QueriousStatement.new(stmt_name, trimmed, raw_oids, schema: probe_plan.schema)
+              ColonnadeStatement.new(stmt_name, trimmed, raw_oids, schema: probe_plan.schema)
             end
           end
         end
@@ -1421,7 +1421,7 @@ module Querious
           described_oids = stmt.param_oids.map { |o| o == OID_UNKNOWN ? OID_TEXT : o }
           return {described_oids, nil} if stmt.empty_query?
 
-          if qstmt = stmt.as?(QueriousStatement)
+          if qstmt = stmt.as?(ColonnadeStatement)
             if meta = qstmt.meta_result
               return {described_oids, meta.returns_rows? ? meta.fields : nil}
             elsif schema = qstmt.schema
@@ -2212,7 +2212,7 @@ module Querious
     # Backwards-compatible PostgreSQL Wire Protocol v3.0 TCP/TLS client backed by `::PgWire::Client`.
     #
     # ```
-    # client = Querious::PG::WireClient.connect("127.0.0.1", 5433, ssl_negotiate: false)
+    # client = Colonnade::PG::WireClient.connect("127.0.0.1", 5433, ssl_negotiate: false)
     # cols, rows = client.simple_query("SELECT 42 AS answer")
     # client.close
     # ```
@@ -2225,11 +2225,11 @@ module Querious
       def self.connect(
         host : String,
         port : Int32,
-        user : String = "querious",
-        database : String = "querious",
+        user : String = "colonnade",
+        database : String = "colonnade",
         password : String? = nil,
         ssl_negotiate : Bool = true,
-        application_name : String = "querious-client",
+        application_name : String = "colonnade-client",
         ssl_context : OpenSSL::SSL::Context::Client? = nil,
         tenant_id : String? = nil,
       ) : WireClient
@@ -2259,11 +2259,11 @@ module Querious
       # an existing connected `raw_socket`.
       def initialize(
         raw_socket : TCPSocket,
-        user : String = "querious",
-        database : String = "querious",
+        user : String = "colonnade",
+        database : String = "colonnade",
         password : String? = nil,
         ssl_negotiate : Bool = true,
-        application_name : String = "querious-client",
+        application_name : String = "colonnade-client",
         ssl_context : OpenSSL::SSL::Context::Client? = nil,
         tenant_id : String? = nil,
       )
@@ -2351,7 +2351,7 @@ module Querious
       # cols, rows = client.extended_query(
       #   "SELECT $1::int + $2::int AS sum",
       #   params: ["10", "32"],
-      #   param_oids: [Querious::PG::OID_INT4, Querious::PG::OID_INT4],
+      #   param_oids: [Colonnade::PG::OID_INT4, Colonnade::PG::OID_INT4],
       # )
       # ```
       def extended_query(
@@ -2461,7 +2461,7 @@ module Querious
       rescue ex : ::PgWire::AuthError
         raise QueryError.new("FATAL", ex.sqlstate, ex.message || "authentication failed")
       rescue ex : ::PgWire::ProtocolError
-        raise Querious::Error.new(ex.message || "PostgreSQL protocol error")
+        raise Colonnade::Error.new(ex.message || "PostgreSQL protocol error")
       end
     end
   end
