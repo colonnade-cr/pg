@@ -1,11 +1,11 @@
-name: colonnade-pg
+name: queryflow-pg
 version: 0.1.0
 
 authors:
   - Stephen Belanger
 
 description: |
-  Pure-Crystal PostgreSQL Wire Protocol v3 server and wire client for Colonnade.
+  Pure-Crystal PostgreSQL Wire Protocol v3 server and wire client for QueryFlow.
 
 crystal: '>= 1.22.0'
 license: MIT
@@ -14,9 +14,9 @@ dependencies:
   pgwire:
     github: Qard/pgwire.cr
     branch: main
-  colonnade-engine:
-    github: colonnade-cr/engine
+  queryflow-engine:
+    github: queryflow-cr/engine
     branch: main
-  colonnade-metrics:
-    github: colonnade-cr/metrics
+  queryflow-metrics:
+    github: queryflow-cr/metrics
     branch: main

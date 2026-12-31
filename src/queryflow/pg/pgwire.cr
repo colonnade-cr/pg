@@ -1,7 +1,7 @@
 require "pgwire"
 require "sync"
-require "colonnade-engine"
-require "colonnade-metrics"
+require "queryflow-engine"
+require "queryflow-metrics"
 
 struct ::PgWire::FieldDescription
   # Builds PostgreSQL `FieldDescription` entries for every field in `schema`,
@@ -12,8 +12,8 @@ struct ::PgWire::FieldDescription
   ) : Array(::PgWire::FieldDescription)
     Array(::PgWire::FieldDescription).new(schema.size) do |idx|
       field = schema[idx]
-      oid = Colonnade::PG.type_oid(field.data_type)
-      fmt = Colonnade::PG::Wire.resolve_format_code(result_formats, idx)
+      oid = QueryFlow::PG.type_oid(field.data_type)
+      fmt = QueryFlow::PG::Wire.resolve_format_code(result_formats, idx)
       new(
         name: field.name,
         type_oid: oid,
@@ -27,19 +27,19 @@ struct ::PgWire::FieldDescription
   end
 end
 
-module Colonnade
+module QueryFlow
   # Pure-Crystal PostgreSQL Wire Protocol v3.0 server (`Server`), wire client
   # (`WireClient`), Arrow-to-DataRow codec helpers (`Wire`), and dynamic
   # `pg_catalog` / `information_schema` layer (`PgCatalog`), built on `Qard/pgwire.cr`.
   #
   # ```
-  # require "colonnade-pg"
+  # require "queryflow-pg"
   #
-  # session = Colonnade::Session.new
-  # server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 5433)
+  # session = QueryFlow::Session.new
+  # server = QueryFlow::PG::Server.new(session, host: "127.0.0.1", port: 5433)
   # server.start
   #
-  # client = Colonnade::PG::WireClient.connect("127.0.0.1", server.port, ssl_negotiate: false)
+  # client = QueryFlow::PG::WireClient.connect("127.0.0.1", server.port, ssl_negotiate: false)
   # cols, rows = client.simple_query("SELECT 1 + 1 AS two")
   # client.close
   # server.stop
@@ -87,11 +87,11 @@ module Colonnade
     # Column description alias backed directly by `::PgWire::FieldDescription`.
     alias FieldDescription = ::PgWire::FieldDescription
 
-    # Maps a Colonnade `Arrow::DataType` to its PostgreSQL wire type OID.
+    # Maps a QueryFlow `Arrow::DataType` to its PostgreSQL wire type OID.
     #
     # ```
-    # Colonnade::PG.type_oid(Arrow::DataType.int64)     # => 20
-    # Colonnade::PG.type_oid(Arrow::DataType.utf8_view) # => 25
+    # QueryFlow::PG.type_oid(Arrow::DataType.int64)     # => 20
+    # QueryFlow::PG.type_oid(Arrow::DataType.utf8_view) # => 25
     # ```
     def self.type_oid(data_type : Arrow::DataType) : Int32
       case data_type.kind
@@ -127,13 +127,13 @@ module Colonnade
       ::PgWire.oid_size(oid)
     end
 
-    # Maps a Colonnade `Arrow::DataType` to its PostgreSQL `typlen`.
+    # Maps a QueryFlow `Arrow::DataType` to its PostgreSQL `typlen`.
     def self.type_size(data_type : Arrow::DataType) : Int16
       oid_size(type_oid(data_type))
     end
 
     # Structured PostgreSQL `ErrorResponse` exception raised by `WireClient`.
-    class QueryError < Colonnade::Error
+    class QueryError < QueryFlow::Error
       # PostgreSQL error severity (e.g. `"ERROR"` or `"FATAL"`).
       getter severity : String
       # Five-character SQLSTATE code (e.g. `"42601"` for syntax error).
@@ -152,9 +152,9 @@ module Colonnade
     #
     # ```
     # buf = IO::Memory.new
-    # Colonnade::PG::Wire.write_command_complete(buf, "SELECT 1")
+    # QueryFlow::PG::Wire.write_command_complete(buf, "SELECT 1")
     # buf.rewind
-    # tag, payload = Colonnade::PG::Wire.read_typed_message(buf).not_nil!
+    # tag, payload = QueryFlow::PG::Wire.read_typed_message(buf).not_nil!
     # tag # => 'C'
     # ```
     module Wire
@@ -766,10 +766,10 @@ module Colonnade
     # Lexical SQL helpers for `$1`, `$2`, ... parameter substitution.
     #
     # ```
-    # sql = Colonnade::PG::SqlParams.substitute(
+    # sql = QueryFlow::PG::SqlParams.substitute(
     #   "SELECT * FROM users WHERE id = $1 AND name = $2",
     #   ["42", "Alice"],
-    #   [Colonnade::PG::OID_INT8, Colonnade::PG::OID_TEXT],
+    #   [QueryFlow::PG::OID_INT8, QueryFlow::PG::OID_TEXT],
     # )
     # sql # => "SELECT * FROM users WHERE id = 42 AND name = 'Alice'"
     # ```
@@ -1046,40 +1046,40 @@ module Colonnade
       end
     end
 
-    # Multi-fiber PostgreSQL Wire Protocol v3.0 TCP/TLS server backed by a `Colonnade::Session`
+    # Multi-fiber PostgreSQL Wire Protocol v3.0 TCP/TLS server backed by a `QueryFlow::Session`
     # and powered by `::PgWire::Server`.
     #
     # Automatically registers `PgCatalog` (`pg_catalog` and `information_schema`) on
     # `session`, and supports Simple Query, Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`),
     # TLS negotiation (including hot-reloadable TLS via `ReloadableTlsContext`),
-    # multi-tenant `SessionProvider` / `QueryExecutor` hooks, and `colonnade-metrics`
+    # multi-tenant `SessionProvider` / `QueryExecutor` hooks, and `queryflow-metrics`
     # `AuthProvider`, `QuotaEnforcer`, and `UsageMeter`.
     #
     # ```
-    # session = Colonnade::Session.new
-    # server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0)
+    # session = QueryFlow::Session.new
+    # server = QueryFlow::PG::Server.new(session, host: "127.0.0.1", port: 0)
     # server.start
     # puts "Listening on port #{server.port}"
     # server.stop
     # ```
     class Server
-      # Callback resolving a per-tenant `Colonnade::Session` for each client connection.
-      alias SessionProvider = Proc(Colonnade::Security::TenantContext?, Colonnade::Session)
+      # Callback resolving a per-tenant `QueryFlow::Session` for each client connection.
+      alias SessionProvider = Proc(QueryFlow::Security::TenantContext?, QueryFlow::Session)
       # Callback executing a SQL query string with tenant context and cancellation token,
-      # returning a streaming `Colonnade::RecordBatchStream`.
-      alias QueryExecutor = Proc(String, Colonnade::Security::TenantContext?, Colonnade::CancellationToken, Colonnade::RecordBatchStream)
+      # returning a streaming `QueryFlow::RecordBatchStream`.
+      alias QueryExecutor = Proc(String, QueryFlow::Security::TenantContext?, QueryFlow::CancellationToken, QueryFlow::RecordBatchStream)
 
-      # Default `Colonnade::Session` backing connections when `#session_provider` is not set.
+      # Default `QueryFlow::Session` backing connections when `#session_provider` is not set.
       getter session : Session
       # Server version string advertised to PostgreSQL clients in startup parameters and `version()`.
       getter server_version : String
       # Returns `true` if cleartext TCP connections are rejected unless upgraded via SSL.
       getter? require_ssl : Bool
-      # Optional `Colonnade::Security::AuthProvider` used to authenticate client credentials.
+      # Optional `QueryFlow::Security::AuthProvider` used to authenticate client credentials.
       getter auth_provider : Security::AuthProvider?
-      # Optional `Colonnade::Security::QuotaEnforcer` enforcing concurrency, scan, and memory budgets.
+      # Optional `QueryFlow::Security::QuotaEnforcer` enforcing concurrency, scan, and memory budgets.
       getter quota_enforcer : Security::QuotaEnforcer?
-      # Optional `Colonnade::Security::UsageMeter` recording per-tenant query bytes.
+      # Optional `QueryFlow::Security::UsageMeter` recording per-tenant query bytes.
       getter usage_meter : Security::UsageMeter?
       # Optional server-enforced maximum statement timeout.
       getter query_timeout : Time::Span?
@@ -1103,7 +1103,7 @@ module Colonnade
         password : String? = nil,
         password_validator : Proc(String, String, Bool)? = nil,
         exec_ctx : Fiber::ExecutionContext = Fiber::ExecutionContext.default,
-        @server_version : String = "16.0 (Colonnade #{Colonnade::VERSION})",
+        @server_version : String = "16.0 (QueryFlow #{QueryFlow::VERSION})",
         ssl_context : OpenSSL::SSL::Context::Server? = nil,
         @require_ssl : Bool = false,
         @auth_provider : Security::AuthProvider? = nil,
@@ -1127,8 +1127,8 @@ module Colonnade
 
         extra_params = {
           "search_path"          => "\"$user\", public",
-          "colonnade.tenant_id"  => "default",
-          "colonnade.project_id" => "default",
+          "queryflow.tenant_id"  => "default",
+          "queryflow.project_id" => "default",
         }
         if to = @query_timeout
           extra_params["statement_timeout"] = to.total_milliseconds.to_i64.to_s
@@ -1233,8 +1233,8 @@ module Colonnade
               ::PgWire::AuthResult.ok(
                 principal: tctx.principal.presence || auth_ctx.user,
                 extra_params: {
-                  "colonnade.tenant_id"  => tctx.tenant_id,
-                  "colonnade.project_id" => tctx.project_id,
+                  "queryflow.tenant_id"  => tctx.tenant_id,
+                  "queryflow.project_id" => tctx.project_id,
                 },
               )
             rescue ex : Security::AuthenticationError
@@ -1261,7 +1261,7 @@ module Colonnade
       end
 
       # Prepared statement metadata stored in `::PgWire::ConnectionContext#statements`.
-      private class ColonnadeStatement < ::PgWire::PreparedStatement
+      private class QueryFlowStatement < ::PgWire::PreparedStatement
         getter meta_result : MetaResult?
         getter schema : Arrow::Schema?
 
@@ -1318,7 +1318,7 @@ module Colonnade
         end
       end
 
-      # Per-connection `::PgWire::Handler` bridging `::PgWire::Server` to `Colonnade::Session`.
+      # Per-connection `::PgWire::Handler` bridging `::PgWire::Server` to `QueryFlow::Session`.
       private class SessionHandler < ::PgWire::Handler
         @server : Server
         @tenant_context : Security::TenantContext? = nil
@@ -1392,7 +1392,7 @@ module Colonnade
           with_pg_errors do
             trimmed = query.strip.rstrip(';').strip
             if trimmed.empty?
-              return ColonnadeStatement.new(stmt_name, "", param_oids, empty_query: true)
+              return QueryFlowStatement.new(stmt_name, "", param_oids, empty_query: true)
             end
 
             max_idx = ::PgWire::SqlUtils.max_param_index(trimmed)
@@ -1400,16 +1400,16 @@ module Colonnade
             raw_oids = Array(Int32).new(param_count) { |i| i < param_oids.size ? param_oids[i] : OID_UNKNOWN }
 
             if param_count == 0 && (meta = try_handle_meta_query(ctx, trimmed, mutate: false))
-              return ColonnadeStatement.new(stmt_name, trimmed, raw_oids, meta_result: meta)
+              return QueryFlowStatement.new(stmt_name, trimmed, raw_oids, meta_result: meta)
             end
 
             probe_sql = param_count > 0 ? SqlParams.substitute_probe(trimmed, raw_oids) : trimmed
             if meta = try_handle_meta_query(ctx, probe_sql, mutate: false)
-              ColonnadeStatement.new(stmt_name, trimmed, raw_oids, meta_result: meta)
+              QueryFlowStatement.new(stmt_name, trimmed, raw_oids, meta_result: meta)
             else
               eff_probe = PgCatalog.catalog_query?(probe_sql) ? PgCatalog.normalize_pg_sql(probe_sql) : probe_sql
               probe_plan = active_session.sql(eff_probe).build
-              ColonnadeStatement.new(stmt_name, trimmed, raw_oids, schema: probe_plan.schema)
+              QueryFlowStatement.new(stmt_name, trimmed, raw_oids, schema: probe_plan.schema)
             end
           end
         end
@@ -1421,7 +1421,7 @@ module Colonnade
           described_oids = stmt.param_oids.map { |o| o == OID_UNKNOWN ? OID_TEXT : o }
           return {described_oids, nil} if stmt.empty_query?
 
-          if qstmt = stmt.as?(ColonnadeStatement)
+          if qstmt = stmt.as?(QueryFlowStatement)
             if meta = qstmt.meta_result
               return {described_oids, meta.returns_rows? ? meta.fields : nil}
             elsif schema = qstmt.schema
@@ -2212,7 +2212,7 @@ module Colonnade
     # Backwards-compatible PostgreSQL Wire Protocol v3.0 TCP/TLS client backed by `::PgWire::Client`.
     #
     # ```
-    # client = Colonnade::PG::WireClient.connect("127.0.0.1", 5433, ssl_negotiate: false)
+    # client = QueryFlow::PG::WireClient.connect("127.0.0.1", 5433, ssl_negotiate: false)
     # cols, rows = client.simple_query("SELECT 42 AS answer")
     # client.close
     # ```
@@ -2225,11 +2225,11 @@ module Colonnade
       def self.connect(
         host : String,
         port : Int32,
-        user : String = "colonnade",
-        database : String = "colonnade",
+        user : String = "queryflow",
+        database : String = "queryflow",
         password : String? = nil,
         ssl_negotiate : Bool = true,
-        application_name : String = "colonnade-client",
+        application_name : String = "queryflow-client",
         ssl_context : OpenSSL::SSL::Context::Client? = nil,
         tenant_id : String? = nil,
       ) : WireClient
@@ -2259,11 +2259,11 @@ module Colonnade
       # an existing connected `raw_socket`.
       def initialize(
         raw_socket : TCPSocket,
-        user : String = "colonnade",
-        database : String = "colonnade",
+        user : String = "queryflow",
+        database : String = "queryflow",
         password : String? = nil,
         ssl_negotiate : Bool = true,
-        application_name : String = "colonnade-client",
+        application_name : String = "queryflow-client",
         ssl_context : OpenSSL::SSL::Context::Client? = nil,
         tenant_id : String? = nil,
       )
@@ -2351,7 +2351,7 @@ module Colonnade
       # cols, rows = client.extended_query(
       #   "SELECT $1::int + $2::int AS sum",
       #   params: ["10", "32"],
-      #   param_oids: [Colonnade::PG::OID_INT4, Colonnade::PG::OID_INT4],
+      #   param_oids: [QueryFlow::PG::OID_INT4, QueryFlow::PG::OID_INT4],
       # )
       # ```
       def extended_query(
@@ -2461,7 +2461,7 @@ module Colonnade
       rescue ex : ::PgWire::AuthError
         raise QueryError.new("FATAL", ex.sqlstate, ex.message || "authentication failed")
       rescue ex : ::PgWire::ProtocolError
-        raise Colonnade::Error.new(ex.message || "PostgreSQL protocol error")
+        raise QueryFlow::Error.new(ex.message || "PostgreSQL protocol error")
       end
     end
   end

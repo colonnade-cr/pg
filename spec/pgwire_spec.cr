@@ -1,7 +1,7 @@
 require "./spec_helper"
 
 private def build_pg_test_session(pool : Arrow::MemoryPool, ctx : Fiber::ExecutionContext = Fiber::ExecutionContext.default)
-  session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+  session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
 
   items_schema = Arrow::Schema.new([
     Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
@@ -21,15 +21,15 @@ private def build_pg_test_session(pool : Arrow::MemoryPool, ctx : Fiber::Executi
   {session, table}
 end
 
-describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)" do
+describe "QueryFlow PostgreSQL Wire Protocol v3 Server & Client (QueryFlow::PG)" do
   it "completes SSLRequest plaintext fallback, StartupMessage, AuthenticationOk, ParameterStatus, and ReadyForQuery" do
     with_checked_pool do |pool|
       session, table = build_pg_test_session(pool)
-      server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server = QueryFlow::PG::Server.new(session, host: "127.0.0.1", port: 0)
       server.start
 
       begin
-        client = Colonnade::PG::WireClient.connect(
+        client = QueryFlow::PG::WireClient.connect(
           "127.0.0.1",
           server.port,
           user: "alice",
@@ -43,7 +43,7 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
           client.server_params["client_encoding"].should eq("UTF8")
           client.server_params["standard_conforming_strings"].should eq("on")
           client.server_params["DateStyle"].should eq("ISO, MDY")
-          client.server_params["server_version"].should contain("Colonnade")
+          client.server_params["server_version"].should contain("QueryFlow")
         ensure
           client.close
         end
@@ -59,16 +59,16 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
       session, table = build_pg_test_session(pool)
 
       # 1. Static password authentication
-      server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0, password: "s3cr3t-password")
+      server = QueryFlow::PG::Server.new(session, host: "127.0.0.1", port: 0, password: "s3cr3t-password")
       server.start
       begin
-        err = expect_raises(Colonnade::PG::QueryError) do
-          Colonnade::PG::WireClient.connect("127.0.0.1", server.port, user: "bob", password: "wrong-password")
+        err = expect_raises(QueryFlow::PG::QueryError) do
+          QueryFlow::PG::WireClient.connect("127.0.0.1", server.port, user: "bob", password: "wrong-password")
         end
         err.sqlstate.should eq("28P01")
         err.severity.should eq("FATAL")
 
-        client = Colonnade::PG::WireClient.connect("127.0.0.1", server.port, user: "bob", password: "s3cr3t-password")
+        client = QueryFlow::PG::WireClient.connect("127.0.0.1", server.port, user: "bob", password: "s3cr3t-password")
         begin
           cols, rows = client.simple_query("SELECT COUNT(*) AS cnt FROM items")
           cols.should eq(["cnt"])
@@ -82,15 +82,15 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
 
       # 2. Custom password_validator callback
       validator = ->(user : String, pwd : String) { user == "admin" && pwd == "letmein" }
-      server2 = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0, password_validator: validator)
+      server2 = QueryFlow::PG::Server.new(session, host: "127.0.0.1", port: 0, password_validator: validator)
       server2.start
       begin
-        err = expect_raises(Colonnade::PG::QueryError) do
-          Colonnade::PG::WireClient.connect("127.0.0.1", server2.port, user: "guest", password: "letmein")
+        err = expect_raises(QueryFlow::PG::QueryError) do
+          QueryFlow::PG::WireClient.connect("127.0.0.1", server2.port, user: "guest", password: "letmein")
         end
         err.sqlstate.should eq("28P01")
 
-        client = Colonnade::PG::WireClient.connect("127.0.0.1", server2.port, user: "admin", password: "letmein")
+        client = QueryFlow::PG::WireClient.connect("127.0.0.1", server2.port, user: "admin", password: "letmein")
         begin
           cols, rows = client.simple_query("SELECT current_user")
           cols.should eq(["current_user"])
@@ -108,21 +108,21 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
   it "executes Simple Query ('Q') across Int64, Float64, Utf8View, Boolean, and NULL values with exact Postgres OIDs" do
     with_checked_pool do |pool|
       session, table = build_pg_test_session(pool)
-      server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server = QueryFlow::PG::Server.new(session, host: "127.0.0.1", port: 0)
       server.start
 
       begin
-        client = Colonnade::PG::WireClient.connect("127.0.0.1", server.port)
+        client = QueryFlow::PG::WireClient.connect("127.0.0.1", server.port)
         begin
           cols, rows = client.simple_query("SELECT id, price, region, active FROM items ORDER BY id ASC")
           cols.should eq(["id", "price", "region", "active"])
 
           # Verify exact Postgres type OIDs in RowDescription
           client.last_fields.map(&.type_oid).should eq([
-            Colonnade::PG::OID_INT8,
-            Colonnade::PG::OID_FLOAT8,
-            Colonnade::PG::OID_TEXT,
-            Colonnade::PG::OID_BOOL,
+            QueryFlow::PG::OID_INT8,
+            QueryFlow::PG::OID_FLOAT8,
+            QueryFlow::PG::OID_TEXT,
+            QueryFlow::PG::OID_BOOL,
           ])
           client.last_command_tag.should eq("SELECT 5")
 
@@ -152,27 +152,27 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
   it "executes Extended Query protocol (Parse -> Bind with $1/$2 -> Describe -> Execute -> Sync -> Close) with filtering, aggregation, and pagination" do
     with_checked_pool do |pool|
       session, table = build_pg_test_session(pool)
-      server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server = QueryFlow::PG::Server.new(session, host: "127.0.0.1", port: 0)
       server.start
 
       begin
-        client = Colonnade::PG::WireClient.connect("127.0.0.1", server.port)
+        client = QueryFlow::PG::WireClient.connect("127.0.0.1", server.port)
         begin
           # 1. Filtered + aggregated extended query with $1 and $2 parameters
           sql = "SELECT region, SUM(price) AS total, COUNT(*) AS cnt FROM items WHERE region = $1 AND price >= $2 GROUP BY region"
           cols, rows = client.extended_query(sql, ["east", "10.0"] of String?)
           cols.should eq(["region", "total", "cnt"])
           client.last_fields.map(&.type_oid).should eq([
-            Colonnade::PG::OID_TEXT,
-            Colonnade::PG::OID_FLOAT8,
-            Colonnade::PG::OID_INT8,
+            QueryFlow::PG::OID_TEXT,
+            QueryFlow::PG::OID_FLOAT8,
+            QueryFlow::PG::OID_INT8,
           ])
           rows.should eq([["east", "40.5", "2"]])
           client.last_command_tag.should eq("SELECT 1")
 
           # 2. Explicit step-by-step Parse -> Describe('S') -> Bind -> Describe('P') -> Execute (paginated) -> Close -> Sync
           stmt_sql = "SELECT id, region FROM items WHERE price >= $1 AND active = $2 ORDER BY id ASC"
-          client.send_parse("s1", stmt_sql, [Colonnade::PG::OID_FLOAT8, Colonnade::PG::OID_BOOL])
+          client.send_parse("s1", stmt_sql, [QueryFlow::PG::OID_FLOAT8, QueryFlow::PG::OID_BOOL])
           client.send_describe('S', "s1")
           client.send_bind("p1", "s1", ["10.0", "t"] of String?)
           client.send_describe('P', "p1")
@@ -186,14 +186,14 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
 
           m2 = client.read_message.not_nil!
           m2[0].should eq('t')
-          Colonnade::PG::Wire.parse_parameter_description(m2[1]).should eq([
-            Colonnade::PG::OID_FLOAT8,
-            Colonnade::PG::OID_BOOL,
+          QueryFlow::PG::Wire.parse_parameter_description(m2[1]).should eq([
+            QueryFlow::PG::OID_FLOAT8,
+            QueryFlow::PG::OID_BOOL,
           ])
 
           m3 = client.read_message.not_nil!
           m3[0].should eq('T')
-          Colonnade::PG::Wire.parse_row_description(m3[1]).map(&.name).should eq(["id", "region"])
+          QueryFlow::PG::Wire.parse_row_description(m3[1]).map(&.name).should eq(["id", "region"])
 
           m4 = client.read_message.not_nil!
           m4[0].should eq('2')
@@ -203,7 +203,7 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
 
           m6 = client.read_message.not_nil!
           m6[0].should eq('D')
-          Colonnade::PG::Wire.parse_data_row(m6[1]).should eq(["1", "east"])
+          QueryFlow::PG::Wire.parse_data_row(m6[1]).should eq(["1", "east"])
 
           m7 = client.read_message.not_nil!
           m7[0].should eq('s') # PortalSuspended because limit=1 stopped before checking EOF
@@ -242,21 +242,21 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
   it "recovers cleanly from SQL syntax and catalog errors on the same TCP connection" do
     with_checked_pool do |pool|
       session, table = build_pg_test_session(pool)
-      server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server = QueryFlow::PG::Server.new(session, host: "127.0.0.1", port: 0)
       server.start
 
       begin
-        client = Colonnade::PG::WireClient.connect("127.0.0.1", server.port)
+        client = QueryFlow::PG::WireClient.connect("127.0.0.1", server.port)
         begin
           # 1. Invalid SQL syntax in Simple Query -> SQLSTATE 42601
-          syntax_err = expect_raises(Colonnade::PG::QueryError) do
+          syntax_err = expect_raises(QueryFlow::PG::QueryError) do
             client.simple_query("SELECT FROM WHERE ???")
           end
           syntax_err.sqlstate.should eq("42601")
           client.ready_status.should eq('I')
 
           # 2. Missing table in Simple Query -> SQLSTATE 42P01
-          table_err = expect_raises(Colonnade::PG::QueryError) do
+          table_err = expect_raises(QueryFlow::PG::QueryError) do
             client.simple_query("SELECT * FROM does_not_exist")
           end
           table_err.sqlstate.should eq("42P01")
@@ -268,7 +268,7 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
           rows.should eq([["3"]])
 
           # 4. Error in Extended Query followed by Sync recovers cleanly
-          ext_err = expect_raises(Colonnade::PG::QueryError) do
+          ext_err = expect_raises(QueryFlow::PG::QueryError) do
             client.extended_query("SELECT * FROM missing_tbl WHERE id = $1", ["1"] of String?)
           end
           ext_err.sqlstate.should eq("42P01")
@@ -291,11 +291,11 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
   it "handles psql introspection and session commands (SET, BEGIN/COMMIT/ROLLBACK, version(), current_database(), SHOW)" do
     with_checked_pool do |pool|
       session, table = build_pg_test_session(pool)
-      server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server = QueryFlow::PG::Server.new(session, host: "127.0.0.1", port: 0)
       server.start
 
       begin
-        client = Colonnade::PG::WireClient.connect(
+        client = QueryFlow::PG::WireClient.connect(
           "127.0.0.1",
           server.port,
           user: "analyst",
@@ -317,14 +317,14 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
           cols, rows = client.simple_query("SHOW server_version")
           cols.should eq(["server_version"])
           rows.size.should eq(1)
-          rows[0][0].not_nil!.should contain("Colonnade")
+          rows[0][0].not_nil!.should contain("QueryFlow")
 
           # SELECT version()
           cols, rows = client.simple_query("SELECT version()")
           cols.should eq(["version"])
           rows.size.should eq(1)
           rows[0][0].not_nil!.should contain("PostgreSQL")
-          rows[0][0].not_nil!.should contain("Colonnade")
+          rows[0][0].not_nil!.should contain("QueryFlow")
 
           # SELECT current_database()
           cols, rows = client.simple_query("SELECT current_database()")
@@ -358,14 +358,14 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("pgwire-spec", maximum: 2)
       session, table = build_pg_test_session(pool, ctx)
-      server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0, exec_ctx: ctx)
+      server = QueryFlow::PG::Server.new(session, host: "127.0.0.1", port: 0, exec_ctx: ctx)
       server.start
 
       begin
         done = Channel(Tuple(Int32, Array(Array(String?)))).new(4)
         4.times do |worker_idx|
           ctx.spawn do
-            c = Colonnade::PG::WireClient.connect("127.0.0.1", server.port)
+            c = QueryFlow::PG::WireClient.connect("127.0.0.1", server.port)
             begin
               _, r = c.extended_query(
                 "SELECT region, COUNT(*) AS cnt FROM items WHERE region = $1 GROUP BY region",
@@ -397,7 +397,7 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
 
   it "formats temporal, narrower numeric, and constant columns with accurate Postgres OIDs and accepts CancelRequest cleanly" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("i32", Arrow::DataType.int32, nullable: false),
         Arrow::Field.new("f32", Arrow::DataType.float32, nullable: false),
@@ -417,20 +417,20 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
       ] of Arrow::ColumnArray)
 
       table = session.register_batches("events", schema, [batch])
-      server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server = QueryFlow::PG::Server.new(session, host: "127.0.0.1", port: 0)
       server.start
 
       begin
-        client = Colonnade::PG::WireClient.connect("127.0.0.1", server.port)
+        client = QueryFlow::PG::WireClient.connect("127.0.0.1", server.port)
         begin
           cols, rows = client.simple_query("SELECT i32, f32, dt, ts, 42 AS answer FROM events")
           cols.should eq(["i32", "f32", "dt", "ts", "answer"])
           client.last_fields.map(&.type_oid).should eq([
-            Colonnade::PG::OID_INT4,
-            Colonnade::PG::OID_FLOAT4,
-            Colonnade::PG::OID_DATE,
-            Colonnade::PG::OID_TIMESTAMP,
-            Colonnade::PG::OID_INT8,
+            QueryFlow::PG::OID_INT4,
+            QueryFlow::PG::OID_FLOAT4,
+            QueryFlow::PG::OID_DATE,
+            QueryFlow::PG::OID_TIMESTAMP,
+            QueryFlow::PG::OID_INT8,
           ])
           rows.should eq([["7", "2.5", "2026-01-15", "2026-01-15 12:30:45", "42"]])
 
@@ -449,7 +449,7 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
           cancel_sock = TCPSocket.new("127.0.0.1", server.port)
           begin
             cancel_sock.write_bytes(16_i32, IO::ByteFormat::BigEndian)
-            cancel_sock.write_bytes(Colonnade::PG::CANCEL_REQUEST_CODE, IO::ByteFormat::BigEndian)
+            cancel_sock.write_bytes(QueryFlow::PG::CANCEL_REQUEST_CODE, IO::ByteFormat::BigEndian)
             cancel_sock.write_bytes(client.backend_pid, IO::ByteFormat::BigEndian)
             cancel_sock.write_bytes(client.backend_secret_key, IO::ByteFormat::BigEndian)
             cancel_sock.flush
@@ -472,7 +472,7 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
 
   it "honors Extended Protocol Bind binary result format codes for scalar, timestamp, date, and null columns" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
 
       schema = Arrow::Schema.new([
         Arrow::Field.new("i64", Arrow::DataType.int64, nullable: false),
@@ -499,13 +499,13 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
         null_txt_builder.finish,
       ] of Arrow::ColumnArray
       batch = Arrow::RecordBatch.new(schema, cols)
-      table = Colonnade::MemoryTable.new(schema, [batch])
+      table = QueryFlow::MemoryTable.new(schema, [batch])
       session.register_table("bin_events", table)
 
-      server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0)
+      server = QueryFlow::PG::Server.new(session, host: "127.0.0.1", port: 0)
       server.start
       begin
-        client = Colonnade::PG::WireClient.connect("127.0.0.1", server.port)
+        client = QueryFlow::PG::WireClient.connect("127.0.0.1", server.port)
         begin
           client.send_parse("bin_stmt", "SELECT i64, f64, flag, sev, dt, ts, txt FROM bin_events")
           client.send_bind("bin_portal", "bin_stmt", [] of String?, result_formats: [1_i16])
@@ -524,7 +524,7 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
           num_cols.should eq(7_i16)
           fmt_codes = [] of Int16
           num_cols.times do
-            Colonnade::PG::Wire.read_cstring(desc_reader)
+            QueryFlow::PG::Wire.read_cstring(desc_reader)
             desc_reader.skip(16)
             fmt_codes << desc_reader.read_bytes(Int16, IO::ByteFormat::BigEndian)
           end
@@ -549,10 +549,10 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
           r.read_bytes(Int16, IO::ByteFormat::BigEndian).should eq(17_i16)
           # date32 (4 bytes BE days since 2000-01-01)
           r.read_bytes(Int32, IO::ByteFormat::BigEndian).should eq(4)
-          r.read_bytes(Int32, IO::ByteFormat::BigEndian).should eq(date_days - Colonnade::PG::Wire::PG_EPOCH_UNIX_DAYS)
+          r.read_bytes(Int32, IO::ByteFormat::BigEndian).should eq(date_days - QueryFlow::PG::Wire::PG_EPOCH_UNIX_DAYS)
           # timestamp (8 bytes BE micros since 2000-01-01)
           r.read_bytes(Int32, IO::ByteFormat::BigEndian).should eq(8)
-          r.read_bytes(Int64, IO::ByteFormat::BigEndian).should eq((ts_ns // 1_000_i64) - Colonnade::PG::Wire::PG_EPOCH_UNIX_MICROS)
+          r.read_bytes(Int64, IO::ByteFormat::BigEndian).should eq((ts_ns // 1_000_i64) - QueryFlow::PG::Wire::PG_EPOCH_UNIX_MICROS)
           # NULL text (-1)
           r.read_bytes(Int32, IO::ByteFormat::BigEndian).should eq(-1)
 
@@ -568,20 +568,20 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
     end
   end
 
-  it "supports delegated PgWire authenticators (SCRAM-SHA-256 and MD5) seamlessly via Colonnade::PG::Server and WireClient" do
+  it "supports delegated PgWire authenticators (SCRAM-SHA-256 and MD5) seamlessly via QueryFlow::PG::Server and WireClient" do
     with_checked_pool do |pool|
       session, table = build_pg_test_session(pool)
 
       scram_auth = PgWire::ScramSha256Authenticator.new({"alice" => "scram-secret"})
-      scram_server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0, authenticator: scram_auth)
+      scram_server = QueryFlow::PG::Server.new(session, host: "127.0.0.1", port: 0, authenticator: scram_auth)
       scram_server.start
       begin
-        err = expect_raises(Colonnade::PG::QueryError) do
-          Colonnade::PG::WireClient.connect("127.0.0.1", scram_server.port, user: "alice", password: "wrong")
+        err = expect_raises(QueryFlow::PG::QueryError) do
+          QueryFlow::PG::WireClient.connect("127.0.0.1", scram_server.port, user: "alice", password: "wrong")
         end
         err.sqlstate.should eq("28P01")
 
-        client = Colonnade::PG::WireClient.connect("127.0.0.1", scram_server.port, user: "alice", password: "scram-secret")
+        client = QueryFlow::PG::WireClient.connect("127.0.0.1", scram_server.port, user: "alice", password: "scram-secret")
         begin
           _, rows = client.simple_query("SELECT COUNT(*) FROM items")
           rows.should eq([["5"]])
@@ -593,15 +593,15 @@ describe "Colonnade PostgreSQL Wire Protocol v3 Server & Client (Colonnade::PG)"
       end
 
       md5_auth = PgWire::Md5Authenticator.new({"bob" => "md5-secret"})
-      md5_server = Colonnade::PG::Server.new(session, host: "127.0.0.1", port: 0, authenticator: md5_auth)
+      md5_server = QueryFlow::PG::Server.new(session, host: "127.0.0.1", port: 0, authenticator: md5_auth)
       md5_server.start
       begin
-        err = expect_raises(Colonnade::PG::QueryError) do
-          Colonnade::PG::WireClient.connect("127.0.0.1", md5_server.port, user: "bob", password: "wrong")
+        err = expect_raises(QueryFlow::PG::QueryError) do
+          QueryFlow::PG::WireClient.connect("127.0.0.1", md5_server.port, user: "bob", password: "wrong")
         end
         err.sqlstate.should eq("28P01")
 
-        client = Colonnade::PG::WireClient.connect("127.0.0.1", md5_server.port, user: "bob", password: "md5-secret")
+        client = QueryFlow::PG::WireClient.connect("127.0.0.1", md5_server.port, user: "bob", password: "md5-secret")
         begin
           _, rows = client.simple_query("SELECT COUNT(*) FROM items")
           rows.should eq([["5"]])
