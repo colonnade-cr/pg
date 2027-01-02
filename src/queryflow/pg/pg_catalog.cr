@@ -558,6 +558,8 @@ module QueryFlow
         MetaResult.new(fields, out_rows, "SELECT #{out_rows.size}")
       end
 
+      # Replaces single-quoted string literals and `--` / `/* ... */` SQL comments with spaces
+      # so catalog detection regexes ignore mentions inside literals or comments.
       private def self.strip_strings_and_comments(sql : String) : String
         out = String::Builder.new(sql.bytesize)
         i = 0
@@ -603,6 +605,7 @@ module QueryFlow
         out.to_s
       end
 
+      # Computes a deterministic 32-bit FNV-1a hash used to derive stable PostgreSQL OIDs.
       private def self.fnv1a_32(input : String) : UInt32
         hash = 2_166_136_261_u32
         input.each_byte do |b|
@@ -612,6 +615,8 @@ module QueryFlow
         hash
       end
 
+      # Idempotently registers PostgreSQL catalog helper UDFs (`format_type`, `pg_encoding_to_char`,
+      # `pg_table_is_visible`, `pg_regex_match`, `quote_ident`, etc.) on `session`.
       private def self.register_helper_udfs(session : QueryFlow::Session, owner : String = "queryflow") : Nil
         unless session.udf?("pg_encoding_to_char")
           session.register_udf("pg_encoding_to_char", Arrow::DataType.utf8_view, nullable: false) do |args, pool|
@@ -721,6 +726,8 @@ module QueryFlow
         end
       end
 
+      # Evaluates `pg_regex_match` / `pg_regex_imatch` over two Arrow string columns,
+      # caching the compiled `Regex` across consecutive rows with the same pattern.
       private def self.eval_pg_regex(
         args : Array(Arrow::ColumnArray),
         pool : Arrow::MemoryPool,
@@ -753,6 +760,7 @@ module QueryFlow
         Arrow::BooleanArray.from_nullable(vals, pool: pool)
       end
 
+      # Extracts an integer value at `row` from `col` as `Int64`, returning `default` if null or non-integer.
       private def self.extract_int64(col : Arrow::ColumnArray, row : Int32, default : Int64) : Int64
         return default if col.null?(row)
         case col

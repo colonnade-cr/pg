@@ -3,6 +3,7 @@ require "sync"
 require "queryflow-engine"
 require "queryflow-metrics"
 
+# Arrow schema conversion extension on `::PgWire::FieldDescription`.
 struct ::PgWire::FieldDescription
   # Builds PostgreSQL `FieldDescription` entries for every field in `schema`,
   # mapping Arrow types to PostgreSQL OIDs and applying optional `result_formats`.
@@ -294,33 +295,55 @@ module QueryFlow
 
       # Column encoding kind hoisted once per batch to avoid per-cell union dispatch.
       private enum CellEncKind : UInt8
+        # Text encoding for `Arrow::BooleanArray` (`"t"` / `"f"`).
         BoolText
+        # Text encoding for `Arrow::Utf8ViewArray`.
         Utf8Text
+        # Text encoding for signed 64-bit `Arrow::Int64Array`.
         Int64Text
+        # Text encoding for signed 32-bit `Arrow::Int32Array`.
         Int32Text
+        # Text encoding for signed 16-bit `Arrow::Int16Array`.
         Int16Text
+        # Text encoding for signed 8-bit `Arrow::Int8Array`.
         Int8Text
+        # Text encoding for unsigned 64-bit `Arrow::UInt64Array`.
         Uint64Text
+        # Text encoding for unsigned 32-bit `Arrow::UInt32Array`.
         Uint32Text
+        # Text encoding for unsigned 16-bit `Arrow::UInt16Array`.
         Uint16Text
+        # Text encoding for unsigned 8-bit `Arrow::UInt8Array`.
         Uint8Text
+        # Text encoding for 64-bit `Arrow::Float64Array`.
         Float64Text
+        # Text encoding for 32-bit `Arrow::Float32Array`.
         Float32Text
+        # Text encoding for `Date32` columns (`YYYY-MM-DD`).
         Date32Text
+        # Text encoding for `Timestamp` columns (`YYYY-MM-DD HH:MM:SS[.ffffff]`).
         TimestampText
+        # Binary wire format encoding fallback dispatched through `write_column_cell_binary`.
         BinaryGeneric
       end
 
+      # Pre-resolved per-column encoding metadata hoisted once per `Arrow::RecordBatch`.
       private struct ColEncoder
+        # Unwrapped underlying `Arrow::ColumnArray` (stripping `ConstantArray` wrappers).
         getter col : Arrow::ColumnArray
+        # Pre-computed cell encoder tag for `#col`.
         getter kind : CellEncKind
+        # Returns `true` if the column was wrapped in `Arrow::ConstantArray` (always index row `0`).
         getter? is_const : Bool
+        # Returns `true` if `#col` has a validity bitmap and requires null checks.
         getter? has_nulls : Bool
 
+        # Creates a `ColEncoder` for one batch column.
         def initialize(@col : Arrow::ColumnArray, @kind : CellEncKind, @is_const : Bool, @has_nulls : Bool)
         end
       end
 
+      # Builds one `ColEncoder` per column in `cols`, hoisting format-code and type dispatch out of the row loop.
       private def build_col_encoders(
         cols : Array(Arrow::ColumnArray),
         result_formats : Array(Int16) | Array(::PgWire::FormatCode) | Nil,
@@ -361,6 +384,7 @@ module QueryFlow
         end
       end
 
+      # Writes a big-endian 32-bit signed integer `val` to `buf`.
       @[AlwaysInline]
       private def write_be32(buf : IO::Memory, val : Int32) : Nil
         b = uninitialized UInt8[4]
@@ -368,6 +392,7 @@ module QueryFlow
         buf.write(b.to_slice)
       end
 
+      # Writes a length-prefixed PostgreSQL text cell for signed 64-bit integer `val` without heap allocation.
       @[AlwaysInline]
       private def write_i64_text_cell(out_buf : IO::Memory, val : Int64) : Nil
         tmp = uninitialized UInt8[28]
@@ -394,6 +419,7 @@ module QueryFlow
         out_buf.write(tmp.to_slice[hdr_pos, digits_len + 4])
       end
 
+      # Writes a length-prefixed PostgreSQL text cell for unsigned 64-bit integer `val` without heap allocation.
       @[AlwaysInline]
       private def write_u64_text_cell(out_buf : IO::Memory, val : UInt64) : Nil
         tmp = uninitialized UInt8[28]
@@ -415,6 +441,7 @@ module QueryFlow
         out_buf.write(tmp.to_slice[hdr_pos, digits_len + 4])
       end
 
+      # Appends a complete PostgreSQL `DataRow` (`'D'`) wire message for `phys_row` into `out_buf`.
       @[AlwaysInline]
       private def write_encoded_row(
         out_buf : IO::Memory,
@@ -575,6 +602,7 @@ module QueryFlow
         ::PgWire::Codec.write_message(io, 'D', row_buf.to_slice)
       end
 
+      # Encodes cell `(col, row)` in PostgreSQL binary wire format into `row_buf`.
       private def write_column_cell_binary(
         row_buf : IO::Memory,
         cell_buf : IO::Memory,
@@ -646,6 +674,7 @@ module QueryFlow
         end
       end
 
+      # Encodes cell `(col, row)` in PostgreSQL text wire format into `row_buf` using scratch `cell_buf`.
       private def write_column_cell(
         row_buf : IO::Memory,
         cell_buf : IO::Memory,
@@ -721,6 +750,7 @@ module QueryFlow
         end
       end
 
+      # Writes the length-prefixed contents of `cell_buf` into `row_buf`.
       @[AlwaysInline]
       private def emit_cell_buf(row_buf : IO::Memory, cell_buf : IO::Memory) : Nil
         slice = cell_buf.to_slice
@@ -728,6 +758,7 @@ module QueryFlow
         row_buf.write(slice)
       end
 
+      # Formats a `Float32` or `Float64` using PostgreSQL text conventions (`NaN`, `Infinity`, `-Infinity`).
       private def format_float(v : Float32 | Float64, io : IO) : Nil
         if v.nan?
           io << "NaN"
@@ -738,6 +769,7 @@ module QueryFlow
         end
       end
 
+      # Formats an Arrow timestamp integer `raw` with `unit` in PostgreSQL text format (`YYYY-MM-DD HH:MM:SS[.ffffff]`).
       private def format_timestamp(raw : Int64, unit : Arrow::TimeUnit?, io : IO) : Nil
         t = case unit
             when Arrow::TimeUnit::Second
@@ -973,6 +1005,7 @@ module QueryFlow
         end
       end
 
+      # Returns a typed dummy SQL literal for PostgreSQL type `oid` used during `Parse` schema probing.
       private def probe_literal_for_oid(oid : Int32) : String
         case oid
         when OID_BOOL                     then "FALSE"
@@ -983,6 +1016,7 @@ module QueryFlow
         end
       end
 
+      # Advances past a single- or double-quoted SQL literal starting at `start`, handling doubled quote escapes.
       private def skip_quoted(sql : String, start : Int32, quote : Char) : Int32
         len = sql.bytesize
         i = start + 1
@@ -1001,6 +1035,7 @@ module QueryFlow
         len
       end
 
+      # Advances past a `-- ...` SQL line comment starting at `start`.
       private def skip_line_comment(sql : String, start : Int32) : Int32
         len = sql.bytesize
         i = start + 2
@@ -1010,6 +1045,7 @@ module QueryFlow
         i < len ? i + 1 : len
       end
 
+      # Advances past a `/* ... */` SQL block comment starting at `start`.
       private def skip_block_comment(sql : String, start : Int32) : Int32
         len = sql.bytesize
         i = start + 2
@@ -1197,6 +1233,7 @@ module QueryFlow
         @pgwire_server.shutdown
       end
 
+      # Resolves the `QueryFlow::Session` for `tenant_ctx` and ensures `PgCatalog` is registered on it.
       protected def session_for(tenant_ctx : Security::TenantContext?) : Session
         sess = if provider = @session_provider
                  provider.call(tenant_ctx)
@@ -1207,14 +1244,17 @@ module QueryFlow
         sess
       end
 
+      # Temporarily associates an authenticated `TenantContext` with the current connection fiber.
       protected def store_tenant_context(tctx : Security::TenantContext) : Nil
         @tenant_mutex.synchronize { @pending_tenants[Fiber.current] = tctx }
       end
 
+      # Retrieves and removes the authenticated `TenantContext` stashed for the current connection fiber.
       protected def take_tenant_context : Security::TenantContext?
         @tenant_mutex.synchronize { @pending_tenants.delete(Fiber.current) }
       end
 
+      # Builds the `::PgWire::Authenticator` from `@auth_provider`, `password_validator`, `password`, or trust mode.
       private def build_authenticator(
         password : String?,
         password_validator : Proc(String, String, Bool)?,
@@ -1262,9 +1302,12 @@ module QueryFlow
 
       # Prepared statement metadata stored in `::PgWire::ConnectionContext#statements`.
       private class QueryFlowStatement < ::PgWire::PreparedStatement
+        # Cached `MetaResult` when this prepared statement is a driver/session meta-command.
         getter meta_result : MetaResult?
+        # Output `Arrow::Schema` inferred during `Parse` for SQL queries.
         getter schema : Arrow::Schema?
 
+        # Creates a prepared statement record holding either a `meta_result` or inferred `schema`.
         def initialize(
           name : String,
           query : String,
@@ -1280,19 +1323,31 @@ module QueryFlow
       # Bound portal state holding either a `MetaResult` or a lazily-executed
       # `LogicalPlan` and optional open `RecordBatchStream` for paginated execution.
       private class PortalState
+        # SQL query text after parameter substitution.
         getter bound_query : String
+        # Cached `MetaResult` when this portal executes a meta-command.
         getter meta_result : MetaResult?
+        # Compiled `LogicalPlan` when this portal executes a SQL query.
         getter plan : LogicalPlan?
+        # Returns `true` if the bound statement was empty.
         getter? empty_query : Bool
 
+        # Active `RecordBatchStream` retained across suspended `Execute` calls.
         property stream : RecordBatchStream?
+        # Active `TaskContext` associated with `#stream` for budget enforcement and metering.
         property task_context : TaskContext?
+        # Cumulative estimated scanned bytes observed across batches in this portal.
         property scanned_bytes : Int64 = 0_i64
+        # Partially consumed `Arrow::RecordBatch` held across paginated `Execute` calls.
         property current_batch : Arrow::RecordBatch?
+        # Logical row offset into `#current_batch` for the next paginated `Execute`.
         property current_row_offset : Int32 = 0
+        # Row offset into `#meta_result` rows for paginated meta-command `Execute`.
         property meta_row_offset : Int32 = 0
+        # Marks whether all rows in this portal have been emitted.
         property exhausted : Bool = false
 
+        # Creates a `PortalState` for `bound_query` with either a `meta_result`, `plan`, or `empty_query` flag.
         def initialize(
           @bound_query : String,
           @meta_result : MetaResult? = nil,
@@ -1301,10 +1356,12 @@ module QueryFlow
         )
         end
 
+        # Returns the output `Arrow::Schema` of `#plan`, if present.
         def schema : Arrow::Schema?
           @plan.try(&.schema)
         end
 
+        # Releases any buffered `Arrow::RecordBatch` and closes any open `RecordBatchStream`.
         def release : Nil
           if b = @current_batch
             @current_batch = nil
@@ -1331,25 +1388,30 @@ module QueryFlow
         @cell_buf = IO::Memory.new(64)
         @out_buf = IO::Memory.new(65_536)
 
+        # Creates a per-connection `SessionHandler` attached to `server`.
         def initialize(@server : Server)
           @database = @server.session.default_catalog_name
           @statement_timeout = @server.query_timeout
         end
 
+        # Returns the authenticated tenant ID for this connection, or `"default"`.
         def tenant_id : String
           @tenant_context.try(&.tenant_id) || "default"
         end
 
+        # Returns the lazily resolved `QueryFlow::Session` for this connection's tenant.
         private def active_session : Session
           @resolved_session ||= @server.session_for(@tenant_context)
         end
 
+        # Captures the authenticated tenant context, database name, and session on connection startup.
         def on_startup(ctx : ::PgWire::ConnectionContext) : Nil
           @tenant_context = @server.take_tenant_context
           @database = ctx.startup_params["database"]?.presence || @server.session.default_catalog_name
           @resolved_session = @server.session_for(@tenant_context)
         end
 
+        # Handles a PostgreSQL Simple Query (`'Q'`) message, splitting and executing each statement.
         def on_simple_query(ctx : ::PgWire::ConnectionContext, sql : String, writer : ::PgWire::RowWriter) : Nil
           stmts = ::PgWire::SqlUtils.split_statements(sql)
           if stmts.empty?
@@ -1383,6 +1445,7 @@ module QueryFlow
           end
         end
 
+        # Handles an Extended Query `Parse` (`'P'`) message, validating SQL and inferring its output schema.
         def on_parse(
           ctx : ::PgWire::ConnectionContext,
           stmt_name : String,
@@ -1414,6 +1477,7 @@ module QueryFlow
           end
         end
 
+        # Handles `Describe` (`'D'`) for a prepared statement (`'S'`), returning parameter OIDs and field descriptions.
         def on_describe_statement(
           ctx : ::PgWire::ConnectionContext,
           stmt : ::PgWire::PreparedStatement,
@@ -1432,6 +1496,7 @@ module QueryFlow
           {described_oids, stmt.fields}
         end
 
+        # Handles an Extended Query `Bind` (`'B'`) message, substituting parameters and planning the portal.
         def on_bind(
           ctx : ::PgWire::ConnectionContext,
           portal : ::PgWire::Portal,
@@ -1476,6 +1541,7 @@ module QueryFlow
           end
         end
 
+        # Handles `Describe` (`'D'`) for a bound portal (`'P'`), returning format-adjusted field descriptions.
         def on_describe_portal(
           ctx : ::PgWire::ConnectionContext,
           portal : ::PgWire::Portal,
@@ -1494,6 +1560,7 @@ module QueryFlow
           end
         end
 
+        # Handles an Extended Query `Execute` (`'E'`) message, streaming up to `max_rows` (or all rows if `0`).
         def on_execute(
           ctx : ::PgWire::ConnectionContext,
           portal : ::PgWire::Portal,
@@ -1520,21 +1587,25 @@ module QueryFlow
           end
         end
 
+        # Handles `Close` (`'C'`) for statements (`'S'`) or portals (`'P'`), releasing portal resources.
         def on_close(ctx : ::PgWire::ConnectionContext, target_type : Char, name : String) : Nil
           if target_type == 'P'
             @portal_states.delete(name).try(&.release)
           end
         end
 
+        # Cancels the currently executing query's `CancellationToken` on an out-of-band `CancelRequest`.
         def on_cancel(ctx : ::PgWire::ConnectionContext) : Nil
           token = @cancel_mutex.synchronize { @active_cancel }
           token.try(&.cancel)
         end
 
+        # Releases all open portal batches and streams when the client disconnects.
         def on_disconnect(ctx : ::PgWire::ConnectionContext) : Nil
           release_all_portals
         end
 
+        # Streams rows from a `MetaResult` portal, honoring `max_rows` pagination.
         private def execute_meta_portal(
           state : PortalState,
           meta : MetaResult,
@@ -1565,6 +1636,7 @@ module QueryFlow
           end
         end
 
+        # Executes a SQL `LogicalPlan` portal, supporting both full streaming and `max_rows` portal suspension.
         private def execute_plan_portal(
           ctx : ::PgWire::ConnectionContext,
           portal : ::PgWire::Portal,
@@ -1683,6 +1755,7 @@ module QueryFlow
           end
         end
 
+        # Creates and registers a `CancellationToken` (with active statement timeout) for the running query.
         private def register_active_cancel(ctx : ::PgWire::ConnectionContext) : CancellationToken
           token = CancellationToken.new(@statement_timeout)
           token.cancel if ctx.cancelled?
@@ -1690,10 +1763,12 @@ module QueryFlow
           token
         end
 
+        # Clears the currently registered active query `CancellationToken`.
         private def clear_active_cancel : Nil
           @cancel_mutex.synchronize { @active_cancel = nil }
         end
 
+        # Pulls the next `Arrow::RecordBatch` from `stream`, skipping watermarks/barriers and raising on `StreamError`.
         private def next_batch_from_stream(stream : RecordBatchStream) : Arrow::RecordBatch?
           loop do
             msg = stream.next_message
@@ -1710,6 +1785,7 @@ module QueryFlow
           end
         end
 
+        # Builds a `TaskContext` configured with tenant quota scan/memory limits and statement timeout.
         private def build_task_context(sess : Session, cancel : CancellationToken) : TaskContext
           quota_cfg = @server.quota_enforcer.try(&.quota_for(tenant_id))
           scan_limit = (quota_cfg && quota_cfg.max_query_scan_bytes > 0_i64) ? quota_cfg.max_query_scan_bytes : nil
@@ -1726,6 +1802,7 @@ module QueryFlow
           )
         end
 
+        # Compiles `plan` into a single-partition physical plan and starts streaming partition `0`.
         private def execute_local_plan_stream(plan : LogicalPlan, cancel : CancellationToken) : {RecordBatchStream, TaskContext}
           sess = active_session
           phys = sess.create_physical_plan(plan)
@@ -1736,10 +1813,12 @@ module QueryFlow
           {phys.execute(0, tctx), tctx}
         end
 
+        # Estimates the byte size of `batch` for scan-budget accounting when stream scan bytes are unavailable.
         private def estimate_batch_bytes(batch : Arrow::RecordBatch) : Int64
           batch.row_count.to_i64 * Math.max(batch.schema.size, 1).to_i64 * 8_i64
         end
 
+        # Checks per-query memory limits and tenant quota scan/memory budgets, raising on violation.
         private def enforce_pg_query_budgets!(tctx : TaskContext?, scanned_bytes : Int64) : Nil
           tctx.try(&.check_memory_limit!)
           if qe = @server.quota_enforcer
@@ -1749,6 +1828,7 @@ module QueryFlow
           end
         end
 
+        # Executes `sql` through a custom `Server::QueryExecutor` and streams `RowDescription` + `DataRow`s to `io`.
         private def stream_executor_to_io(
           ctx : ::PgWire::ConnectionContext,
           io : IO,
@@ -1800,6 +1880,7 @@ module QueryFlow
           rows_sent
         end
 
+        # Executes `plan` locally and streams optional `RowDescription` plus `DataRow` messages to `io`.
         private def stream_plan_to_io(
           ctx : ::PgWire::ConnectionContext,
           io : IO,
@@ -1852,6 +1933,7 @@ module QueryFlow
           rows_sent
         end
 
+        # Encodes and writes up to `limit` logical rows from `batch` starting at `start_offset` to `io`.
         private def emit_batch_rows(
           io : IO,
           batch : Arrow::RecordBatch,
@@ -1862,6 +1944,7 @@ module QueryFlow
           Wire.write_batch_data_rows(io, batch, start_offset, limit, @out_buf, @cell_buf, result_formats)
         end
 
+        # Writes a complete `MetaResult` (optional `RowDescription`, `DataRow`s, and `CommandComplete`) to `io`.
         private def write_meta_result(io : IO, meta : MetaResult, send_row_desc : Bool) : Nil
           @out_buf.clear
           if meta.returns_rows?
@@ -2095,6 +2178,7 @@ module QueryFlow
           nil
         end
 
+        # Zero-allocation ASCII word-boundary scan checking whether `sql` contains a `FROM` keyword.
         private def has_sql_from_keyword?(sql : String) : Bool
           bytes = sql.to_slice
           len = bytes.size
@@ -2118,6 +2202,7 @@ module QueryFlow
           false
         end
 
+        # Returns `true` if `b` is an ASCII SQL identifier character (`[A-Za-z0-9_]`).
         @[AlwaysInline]
         private def ascii_ident_byte?(b : UInt8) : Bool
           (b >= 'a'.ord.to_u8 && b <= 'z'.ord.to_u8) ||
@@ -2126,6 +2211,7 @@ module QueryFlow
             b == '_'.ord.to_u8
         end
 
+        # Strips a single pair of enclosing single or double SQL quotes from `val`, if present.
         private def strip_sql_quotes(val : String) : String
           if val.size >= 2 && ((val.starts_with?('\'') && val.ends_with?('\'')) || (val.starts_with?('"') && val.ends_with?('"')))
             val[1..-2]
@@ -2134,6 +2220,7 @@ module QueryFlow
           end
         end
 
+        # Looks up a session parameter by case-insensitive `name` in `ctx.server_params`.
         private def lookup_session_param(ctx : ::PgWire::ConnectionContext, name : String) : String
           low = name.downcase
           ctx.server_params.each do |k, v|
@@ -2142,6 +2229,7 @@ module QueryFlow
           ""
         end
 
+        # Updates a session parameter in `ctx.server_params`, also enforcing `statement_timeout` bounds.
         private def set_session_param(ctx : ::PgWire::ConnectionContext, name : String, value : String) : Nil
           low = name.downcase
           if low == "statement_timeout"
@@ -2159,6 +2247,7 @@ module QueryFlow
           ctx.server_params[low] = value
         end
 
+        # Parses a PostgreSQL `statement_timeout` value (`"500ms"`, `"5s"`, or integer milliseconds) into a `Time::Span`.
         private def parse_pg_timeout(value : String) : Time::Span?
           trimmed = value.strip.downcase
           return nil if trimmed.empty? || trimmed == "0" || trimmed == "0ms" || trimmed == "0s"
@@ -2173,6 +2262,7 @@ module QueryFlow
           end
         end
 
+        # Executes the block, translating QueryFlow exceptions into structured `::PgWire::QueryError`s.
         private def with_pg_errors(&)
           yield
         rescue ex : IO::Error | ::PgWire::ProtocolError | ::PgWire::QueryError
@@ -2181,6 +2271,7 @@ module QueryFlow
           raise ::PgWire::QueryError.new("ERROR", sqlstate_for(ex), ex.message || ex.class.name)
         end
 
+        # Maps a QueryFlow or security exception to its corresponding PostgreSQL 5-character SQLSTATE code.
         private def sqlstate_for(ex : Exception) : String
           case ex
           when QueryTimeoutError, QueryCancelledError
@@ -2202,6 +2293,7 @@ module QueryFlow
           end
         end
 
+        # Releases and clears all open `PortalState` entries on this connection.
         private def release_all_portals : Nil
           @portal_states.each_value(&.release)
           @portal_states.clear
@@ -2454,6 +2546,7 @@ module QueryFlow
         @client.close
       end
 
+      # Executes the block, translating `::PgWire` query/auth/protocol errors into `QueryFlow::PG::QueryError` or `QueryFlow::Error`.
       protected def self.wrap_errors(&)
         yield
       rescue ex : ::PgWire::QueryError
